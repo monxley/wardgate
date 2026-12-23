@@ -1,4 +1,12 @@
-use std::time::Instant;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 pub struct Quota {
     remaining: Option<u64>,
@@ -25,6 +33,16 @@ impl Quota {
             }),
         }
     }
+    pub fn remaining(&self) -> Option<u64> {
+        self.remaining
+    }
+    pub fn restore_remaining(&mut self, remaining: Option<u64>, max_calls: Option<u64>) {
+        self.remaining = match (remaining, max_calls) {
+            (Some(left), Some(max)) => Some(left.min(max)),
+            (None, max) => max,
+            (left, None) => left,
+        };
+    }
     pub fn take(&mut self) -> bool {
         self.take_at(Instant::now())
     }
@@ -47,6 +65,56 @@ impl Quota {
         true
     }
 }
+
+#[derive(Default, Serialize, Deserialize)]
+struct Snapshot {
+    default_remaining: Option<u64>,
+    sessions: HashMap<String, u64>,
+}
+
+pub struct QuotaStore {
+    path: PathBuf,
+}
+
+impl QuotaStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+    pub fn load(&self) -> Result<(Option<u64>, HashMap<String, u64>)> {
+        if !self.path.try_exists()? {
+            return Ok((None, HashMap::new()));
+        }
+        let snap: Snapshot = serde_json::from_slice(&fs::read(&self.path)?)
+            .with_context(|| format!("invalid quota state {}", self.path.display()))?;
+        Ok((snap.default_remaining, snap.sessions))
+    }
+    pub fn save(
+        &self,
+        default_remaining: Option<u64>,
+        sessions: &HashMap<String, u64>,
+    ) -> Result<()> {
+        let snap = Snapshot {
+            default_remaining,
+            sessions: sessions.clone(),
+        };
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&serde_json::to_vec(&snap)?)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.path)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,5 +136,16 @@ mod tests {
         assert!(q.take_at(t));
         assert!(q.take_at(t));
         assert!(!q.take_at(t));
+    }
+    #[test]
+    fn persist_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = QuotaStore::open(&tmp.path().join("quota.json")).unwrap();
+        let mut sessions = HashMap::new();
+        sessions.insert("a".into(), 2);
+        store.save(Some(7), &sessions).unwrap();
+        let (remaining, loaded) = store.load().unwrap();
+        assert_eq!(remaining, Some(7));
+        assert_eq!(loaded.get("a"), Some(&2));
     }
 }

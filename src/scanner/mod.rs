@@ -1,3 +1,4 @@
+mod decode;
 mod exfil;
 mod secrets;
 use serde_json::Value;
@@ -8,39 +9,74 @@ pub struct Finding {
 }
 pub fn scan(s: &str) -> Vec<Finding> {
     let mut out = vec![];
-    secrets::find(s, "", &mut out);
-    exfil::find(s, &mut out);
+    scan_into(s, "", &mut out);
     out
 }
+fn scan_into(s: &str, key: &str, out: &mut Vec<Finding>) {
+    secrets::find(s, key, out);
+    exfil::find(s, out);
+    if let Some(decoded) = decode::percent_decode(s) {
+        secrets::find(&decoded, key, out);
+        exfil::find(&decoded, out);
+        if let Some(again) = decode::percent_decode(&decoded) {
+            secrets::find(&again, key, out);
+            exfil::find(&again, out);
+        }
+    }
+    if let Some(bytes) = decode::hex_decode(s) {
+        let decoded = String::from_utf8_lossy(&bytes);
+        secrets::find(&decoded, key, out);
+        exfil::find(&decoded, out);
+    }
+}
 pub fn pre_call(v: &Value) -> Vec<Finding> {
-    fn visit(v: &Value, key: &str, out: &mut Vec<Finding>) {
+    fn visit(
+        v: &Value,
+        key: &str,
+        out: &mut Vec<Finding>,
+        joined: &mut String,
+        strings: &mut usize,
+    ) {
         match v {
             Value::String(s) => {
-                secrets::find(s, key, out);
-                exfil::find(s, out);
+                scan_into(s, key, out);
+                joined.push_str(s);
+                *strings += 1;
             }
             Value::Object(o) => {
                 for (k, v) in o {
                     out.extend(scan(k));
-                    visit(v, k, out);
+                    visit(v, k, out, joined, strings);
                 }
             }
             Value::Array(a) => {
                 for item in a {
-                    visit(item, key, out);
+                    visit(item, key, out, joined, strings);
                 }
             }
             _ => (),
         }
     }
     let mut out = vec![];
-    visit(v, "", &mut out);
+    let mut joined = String::new();
+    let mut strings = 0;
+    visit(v, "", &mut out, &mut joined, &mut strings);
+    if strings > 1 && joined.len() >= 16 {
+        scan_into(&joined, "", &mut out);
+    }
     out
 }
 fn replace(s: &mut String, key: &str) -> usize {
     let mut hits = vec![];
     secrets::find(s, key, &mut hits);
     if hits.is_empty() {
+        if let Some(decoded) = decode::percent_decode(s) {
+            secrets::find(&decoded, key, &mut hits);
+            if !hits.is_empty() {
+                *s = "[REDACTED:ENCODED]".into();
+                return 1;
+            }
+        }
         return 0;
     }
     hits.sort_by_key(|h| h.range.start);
@@ -79,6 +115,20 @@ pub fn redact(v: &mut Value) -> usize {
     visit(v, "")
 }
 pub fn response(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, usize)> {
+    response_with_overlap(bytes, "")
+}
+pub fn response_with_overlap(bytes: Vec<u8>, overlap: &str) -> anyhow::Result<(Vec<u8>, usize)> {
+    if !overlap.is_empty() {
+        let mut joined = overlap.to_owned();
+        joined.push_str(&String::from_utf8_lossy(&bytes));
+        if !scan(&joined).is_empty() && scan(&String::from_utf8_lossy(&bytes)).is_empty() {
+            if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                let count = redact(&mut v).max(1);
+                return Ok((serde_json::to_vec(&v)?, count));
+            }
+            return Ok((b"[REDACTED:SPLIT]".to_vec(), 1));
+        }
+    }
     if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
         let count = redact(&mut v);
         return Ok((
@@ -93,6 +143,11 @@ pub fn response(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, usize)> {
     let mut s = String::from_utf8(bytes)?;
     let count = replace(&mut s, "");
     Ok((s.into_bytes(), count))
+}
+pub fn tail_overlap(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    let start = s.len().saturating_sub(48);
+    s[start..].to_owned()
 }
 #[cfg(test)]
 mod tests {
@@ -131,6 +186,15 @@ mod tests {
         assert!(!pre_call(&json!({"api_key":"A1b2C3d4E5f6G7h8I9j0"})).is_empty());
     }
     #[test]
+    fn encoded_and_split() {
+        assert!(
+            !scan("AKIAABCDEFGHIJKLMNOP".replace('A', "%41").as_str()).is_empty()
+                || !scan("%41KIAABCDEFGHIJKLMNOP").is_empty()
+        );
+        assert!(!pre_call(&json!({"a":"AKIAABCD","b":"EFGHIJKLMNOP"})).is_empty());
+        assert!(!scan(&hex::encode("AKIAABCDEFGHIJKLMNOP")).is_empty());
+    }
+    #[test]
     fn exfiltration() {
         for h in [
             "../",
@@ -154,5 +218,6 @@ mod tests {
                 "{h}"
             );
         }
+        assert!(!scan("http://2130706433/").is_empty());
     }
 }

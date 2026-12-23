@@ -1,8 +1,9 @@
 [package]
 name = "wardgate"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
+description = "Single-binary MCP and AI agent security gateway"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -37,6 +38,12 @@ futures-util = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
 seccompiler = "0.5"
+
+[features]
+default = []
+# Deterministic ML-DSA-65 envelope adapter for tests and format work.
+# This is not a post-quantum implementation. See docs/adr/003-merkle-audit-log.md.
+pq-preview = []
 
 [dev-dependencies]
 criterion = "0.5"

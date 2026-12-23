@@ -1,9 +1,13 @@
-use super::{quota::Quota, Action, Policy};
+use super::{
+    path::{collect_paths, confine_path},
+    quota::{Quota, QuotaStore},
+    Action, Policy,
+};
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::RegexSet;
 use serde_json::Value;
-use std::{collections::HashMap, net::IpAddr, sync::Mutex};
+use std::{collections::HashMap, net::IpAddr, path::Path, sync::Mutex};
 use url::Url;
 
 pub struct PolicyEngine {
@@ -12,6 +16,7 @@ pub struct PolicyEngine {
     policy: Policy,
     quota: Mutex<Quota>,
     sessions: Mutex<HashMap<String, Quota>>,
+    store: Mutex<Option<QuotaStore>>,
 }
 struct Compiled {
     allow: GlobSet,
@@ -65,7 +70,54 @@ impl PolicyEngine {
             policy,
             quota,
             sessions: Mutex::default(),
+            store: Mutex::new(None),
         })
+    }
+    pub fn persist_quotas(&self, path: &Path) -> Result<()> {
+        let store = QuotaStore::open(path)?;
+        let (remaining, saved) = store.load()?;
+        let d = &self.policy.defaults;
+        if let Ok(mut quota) = self.quota.lock() {
+            quota.restore_remaining(remaining, d.max_calls);
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            for (id, left) in saved {
+                if sessions.len() >= 4096 {
+                    break;
+                }
+                let mut quota = Quota::new(d.max_calls, d.rate_per_second, d.burst);
+                quota.restore_remaining(Some(left), d.max_calls);
+                sessions.insert(id, quota);
+            }
+        }
+        *self
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("quota store lock poisoned"))? = Some(store);
+        self.flush_quotas();
+        Ok(())
+    }
+    fn flush_quotas(&self) {
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        let Some(store) = store.as_ref() else {
+            return;
+        };
+        let default_remaining = self.quota.lock().ok().and_then(|q| q.remaining());
+        let sessions = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|s| {
+                s.iter()
+                    .filter_map(|(id, q)| q.remaining().map(|n| (id.clone(), n)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Err(e) = store.save(default_remaining, &sessions) {
+            tracing::error!("quota persist failed: {e:#}");
+        }
     }
     /// Only upstream-issued IDs get independent budgets. Unknown IDs share
     /// the default budget so clients cannot mint quota by changing headers.
@@ -78,22 +130,32 @@ impl PolicyEngine {
                     .or_insert_with(|| Quota::new(d.max_calls, d.rate_per_second, d.burst));
             }
         }
+        self.flush_quotas();
     }
     pub fn close_session(&self, id: &str) {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.remove(id);
         }
+        self.flush_quotas();
     }
     fn reserve(&self, session: Option<&str>) -> bool {
-        if let Some(id) = session {
+        let taken = if let Some(id) = session {
             let Ok(mut sessions) = self.sessions.lock() else {
                 return false;
             };
             if let Some(quota) = sessions.get_mut(id) {
-                return quota.take();
+                quota.take()
+            } else {
+                drop(sessions);
+                self.quota.lock().is_ok_and(|mut q| q.take())
             }
+        } else {
+            self.quota.lock().is_ok_and(|mut q| q.take())
+        };
+        if taken {
+            self.flush_quotas();
         }
-        self.quota.lock().is_ok_and(|mut q| q.take())
+        taken
     }
     /// Reserves quota before approval so pending requests cannot exceed the cap.
     pub fn evaluate(&self, name: &str, args: &Value) -> Action {
@@ -138,21 +200,44 @@ impl PolicyEngine {
             if resource.is_some() && file.is_none() {
                 return Action::Deny;
             }
-            let path = if let Some(uri) = file {
+            let file_path = file.and_then(|uri| {
                 Url::parse(uri)
                     .ok()
                     .and_then(|u| u.to_file_path().ok())
                     .and_then(|p| p.into_os_string().into_string().ok())
-            } else {
-                args["path"].as_str().map(str::to_owned)
-            };
-            let Some(path) = path.as_deref().and_then(normalize_path) else {
+            });
+            if file.is_some() && file_path.is_none() {
                 return Action::Deny;
-            };
-            if rule.is_some_and(|r| {
-                r.deny.is_match(&path) || (!r.allow.is_empty() && !r.allow.is_match(&path))
-            }) {
+            }
+            let mut paths = collect_paths(args, file_path);
+            if paths.is_empty() {
+                if let Some(path) = args["path"].as_str() {
+                    paths.push(path.to_owned());
+                }
+            }
+            if paths.is_empty() {
                 return Action::Deny;
+            }
+            for raw in paths {
+                let Some(lexical) = normalize_path(&raw) else {
+                    return Action::Deny;
+                };
+                if rule.is_some_and(|r| {
+                    r.deny.is_match(&lexical)
+                        || (!r.allow.is_empty() && !r.allow.is_match(&lexical))
+                }) {
+                    return Action::Deny;
+                }
+                let Some(path) = confine_path(&raw) else {
+                    return Action::Deny;
+                };
+                if path != lexical
+                    && rule.is_some_and(|r| {
+                        r.deny.is_match(&path) || (!r.allow.is_empty() && !r.allow.is_match(&path))
+                    })
+                {
+                    return Action::Deny;
+                }
             }
         }
         let web = resource.filter(|s| {

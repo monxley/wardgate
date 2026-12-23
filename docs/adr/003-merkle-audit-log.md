@@ -1,6 +1,6 @@
 # ADR 003 — Merkle audit log
 
-Accepted for wardgate v0.1.0.
+Accepted for wardgate v0.1.0. Updated for v0.2.0 proof, witness and Ciphra-boundary work.
 
 Each newline commits one RFC 8785 canonical JSON entry. Sequence numbers start at one. The timestamp is Unix time in nanoseconds, subject to JCS binary64 rounding. The log stores a keyed BLAKE3 digest of canonical arguments. Provide a persistent deployment key for comparisons across restarts. Without one the process generates a temporary key.
 
@@ -26,6 +26,23 @@ JCS uses UTF-16 key ordering, ECMAScript number rendering and minimal escaping. 
 
 Entries and C2SP `tlog-checkpoint` notes carry `schema_version: 1`, `hash_alg: blake3` and `sig_alg: ed25519`. Ed25519 signs the checkpoint body including its extensions. Verify against a pinned public key. An unterminated WAL tail with an otherwise valid, matching prefix yields exit 3. A corrupt complete record, root mismatch, invalid signature or rollback yields exit 2, even if a partial tail also exists.
 
-## Ciphra interoperability target
+## v0.2 proof and witness surface
 
-The proposed wardgate v0.2 integration targets [Ciphra](https://github.com/monxley/Ciphra)'s tamper-evident audit chain, Merkle inclusion proofs and ML-DSA-65 signed roots. Bind the verified v1 origin, size and root to a transition record before accepting a new suite. Validate byte encodings and proof semantics with shared test vectors first. This is a migration design only. v0.1 provides local Ed25519 signing and full-log replay, with no PQC, KMS/HSM or partial-proof CLI.
+v0.2 keeps the v1 leaf bytes, BLAKE3 domains, Ed25519 C2SP notes and `schema_version` / `hash_alg` / `sig_alg` fields. Existing logs and checkpoints remain verifiable with `wardgate verify`.
+
+RFC 6962 inclusion and consistency proofs are generated from a replay of the WAL (`wardgate proof`) and checked independently (`wardgate verify-proof`). Verification rejects truncated paths, flipped sibling hashes and size rollback.
+
+An optional `--witness` URL receives a JSON receipt containing the signed checkpoint note, origin, size and root. `wardgate verify-witness` checks the receipt against a pinned public key. Delivery uses an explicit timeout and fails closed. A witness is an external anchor, not a consensus protocol.
+
+## Ciphra / ML-DSA-65 boundary
+
+[Ciphra](https://github.com/monxley/Ciphra) is a separate workspace. It is not published on crates.io, its default branch is a design branch, and its audited ML-DSA backend is documented as unbound. Linking that tree would pull an encrypted-database stack into this gateway.
+
+v0.2 therefore ships:
+
+- a `CheckpointSigner` trait with the existing Ed25519 implementation;
+- `wardgate ciphra-bridge`, which binds a verified v1 origin, size, root and checkpoint digest into a `schema_version: 2` transition record whose `next_sig_alg` is `ml-dsa-65` and whose status is `pending-crate-integration`;
+- an optional `pq-preview` feature with a deterministic test adapter named `ml-dsa-65-preview`.
+
+The preview adapter is **not** ML-DSA and provides no post-quantum security. Production `ml-dsa-65` verification is rejected until a reviewed crate or a published Ciphra signing crate can be integrated without changing default-build cost. Unknown algorithms are rejected. A future suite still requires a signed transition from the last verified v1 checkpoint.
+

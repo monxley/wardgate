@@ -10,6 +10,15 @@ pub enum Action {
     RequireApproval,
 }
 
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolsListMode {
+    Off,
+    #[default]
+    Warn,
+    Block,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -20,7 +29,7 @@ pub struct Policy {
     pub sandbox: Sandbox,
     pub tools: Vec<Rule>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     pub redact_secrets_in_responses: bool,
@@ -29,6 +38,28 @@ pub struct Defaults {
     pub max_payload_bytes: Option<usize>,
     pub rate_per_second: Option<u32>,
     pub burst: Option<u32>,
+    /// Evaluate and log would-be denials without blocking the call.
+    pub observe: bool,
+    pub tools_list: ToolsListMode,
+    pub tools_list_max_description: Option<usize>,
+    /// Optional JSON pin of previously observed tool names and descriptions.
+    pub tools_list_pin: Option<String>,
+}
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            redact_secrets_in_responses: false,
+            action: Action::Deny,
+            max_calls: None,
+            max_payload_bytes: None,
+            rate_per_second: None,
+            burst: None,
+            observe: false,
+            tools_list: ToolsListMode::Warn,
+            tools_list_max_description: None,
+            tools_list_pin: None,
+        }
+    }
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -62,13 +93,17 @@ impl Policy {
             d.max_calls != Some(0)
                 && d.max_payload_bytes != Some(0)
                 && d.rate_per_second != Some(0)
-                && d.burst != Some(0),
+                && d.burst != Some(0)
+                && d.tools_list_max_description != Some(0),
             "limits must be positive"
         );
         ensure!(
             d.burst.is_none() || d.rate_per_second.is_some(),
             "burst requires rate_per_second"
         );
+        if let Some(pin) = &d.tools_list_pin {
+            ensure!(!pin.trim().is_empty(), "empty tools_list_pin");
+        }
         ensure!(!self.sandbox.tcp_ports.contains(&0), "invalid TCP port");
         for path in self
             .sandbox

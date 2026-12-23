@@ -125,3 +125,28 @@ fn cve_2012_2459_no_odd_leaf_duplication() {
     tree.push(b"c");
     assert_ne!(root, tree.root());
 }
+
+#[test]
+fn inclusion_and_consistency_proofs_reject_forgeries() {
+    use wardgate::audit::proof::{
+        consistency_path, inclusion_path, root_of, verify_consistency, verify_inclusion,
+    };
+    let f = Fixture::new();
+    let (tree, leaves) = wardgate::audit::log::load_leaves(&f.0.path().join("log")).unwrap();
+    let proof = inclusion_path(&leaves, 1).unwrap();
+    verify_inclusion(leaves[1], 1, tree.size, &proof, tree.root()).unwrap();
+    let mut forged = proof.clone();
+    forged[0][0] ^= 1;
+    assert!(verify_inclusion(leaves[1], 1, tree.size, &forged, tree.root()).is_err());
+    assert!(verify_inclusion(
+        leaves[1],
+        1,
+        tree.size,
+        &proof[..proof.len() - 1],
+        tree.root()
+    )
+    .is_err());
+    let cons = consistency_path(&leaves, 1).unwrap();
+    verify_consistency(1, tree.size, root_of(&leaves[..1]), tree.root(), &cons).unwrap();
+    assert!(verify_consistency(tree.size, 1, tree.root(), root_of(&leaves[..1]), &cons).is_err());
+}

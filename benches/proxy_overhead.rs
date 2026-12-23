@@ -28,6 +28,7 @@ tools:
         require_sandbox: false,
         approval: Box::new(AutoDenyGate),
         audit: Some(AuditLog::open(&dir.path().join("wal"), None, None, false).unwrap()),
+        observe: false,
     };
     let args = json!({"path":"/srv/data/report.txt"});
     let denied = json!({"path":"/srv/data/.env"});

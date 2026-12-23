@@ -13,7 +13,8 @@ use std::{
 use url::Url;
 use wardgate::{
     approval::{ApprovalGate, TtyApprovalGate, WebhookApprovalGate},
-    audit::{self, checkpoint::Publisher, AuditLog},
+    audit::{self, checkpoint::Publisher, log::load_leaves, proof, AuditLog},
+    init,
     policy::PolicyEngine,
     transport::{self, Gateway},
 };
@@ -35,6 +36,10 @@ enum Commands {
         listen: SocketAddr,
         #[arg(long)]
         upstream: Url,
+        #[arg(long)]
+        auth_token_env: Option<String>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
     },
     /// Wrap a line-delimited stdio server.
     Wrap {
@@ -70,6 +75,53 @@ enum Commands {
         #[arg(long)]
         origin: Option<String>,
     },
+    /// Write a starter policy preset.
+    Init {
+        #[arg(long, default_value = "cursor")]
+        preset: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Write an RFC 6962 inclusion or consistency proof.
+    Proof {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        index: Option<u64>,
+        #[arg(long)]
+        old_size: Option<u64>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify an inclusion or consistency proof.
+    VerifyProof {
+        #[arg(long)]
+        proof: PathBuf,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long)]
+        old_root: Option<String>,
+    },
+    /// Verify an independently retained witness receipt.
+    VerifyWitness {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+    },
+    /// Emit a Ciphra transition record from a v1 checkpoint.
+    CiphraBridge {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum SyncMode {
@@ -96,6 +148,14 @@ struct Options {
     approval_webhook: Option<Url>,
     #[arg(long, default_value_t = 30)]
     approval_timeout_secs: u64,
+    #[arg(long)]
+    observe: bool,
+    #[arg(long)]
+    quota_state: Option<PathBuf>,
+    #[arg(long)]
+    witness: Option<String>,
+    #[arg(long, default_value_t = 10)]
+    witness_timeout_secs: u64,
 }
 fn load(path: &Path) -> Result<PolicyEngine> {
     PolicyEngine::from_yaml(&fs::read_to_string(path)?)
@@ -114,6 +174,9 @@ impl Options {
             "checkpoint output requires --signing-key and vice versa"
         );
         let policy = load(&self.policy)?;
+        if let Some(path) = &self.quota_state {
+            policy.persist_quotas(path)?;
+        }
         // Recovery may truncate an incomplete WAL. Never use an input file as the WAL.
         if let Some(log) = &self.audit_log {
             if log.try_exists()? {
@@ -141,7 +204,14 @@ impl Options {
         };
         let publisher = self
             .signing_key
-            .map(|key| Publisher::new(&key, self.checkpoint, self.checkpoint_sink))
+            .map(|key| {
+                let publisher = Publisher::new(&key, self.checkpoint, self.checkpoint_sink)?;
+                if let Some(url) = self.witness {
+                    publisher.with_witness(url, Duration::from_secs(self.witness_timeout_secs))
+                } else {
+                    Ok(publisher)
+                }
+            })
             .transpose()?;
         let audit = self
             .audit_log
@@ -159,7 +229,31 @@ impl Options {
             approval,
             audit,
             require_sandbox: false,
+            observe: self.observe,
         })
+    }
+}
+
+fn load_auth_token(
+    env_name: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<Option<Zeroizing<String>>> {
+    match (env_name, file) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("use only one of --auth-token-env or --auth-token-file")
+        }
+        (Some(name), None) => {
+            let value = std::env::var(&name).with_context(|| format!("missing {name}"))?;
+            ensure!(!value.is_empty(), "empty auth token");
+            Ok(Some(Zeroizing::new(value)))
+        }
+        (None, Some(path)) => {
+            let value = fs::read_to_string(&path)?;
+            let value = value.trim().to_owned();
+            ensure!(!value.is_empty(), "empty auth token");
+            Ok(Some(Zeroizing::new(value)))
+        }
     }
 }
 fn keygen(dir: &Path, origin: Option<String>) -> Result<()> {
@@ -207,7 +301,12 @@ async fn main() -> Result<()> {
             options,
             listen,
             upstream,
-        } => transport::http::run(listen, upstream, Arc::new(options.gateway()?)).await,
+            auth_token_env,
+            auth_token_file,
+        } => {
+            let token = load_auth_token(auth_token_env, auth_token_file)?;
+            transport::http::run(listen, upstream, Arc::new(options.gateway()?), token).await
+        }
         Commands::Wrap {
             options,
             require_sandbox,
@@ -246,6 +345,119 @@ async fn main() -> Result<()> {
             }
         },
         Commands::Keygen { out_dir, origin } => keygen(&out_dir, origin),
+        Commands::Init {
+            preset,
+            dir,
+            force,
+            list,
+        } => {
+            if list {
+                println!("presets:\n{}", init::list_presets());
+                return Ok(());
+            }
+            let path = init::write_policy(&dir, &preset, force)?;
+            print!("{}", init::next_steps(&preset, &path));
+            Ok(())
+        }
+        Commands::Proof {
+            log,
+            index,
+            old_size,
+            out,
+        } => {
+            let (tree, leaves) = load_leaves(&log)?;
+            let json = if let Some(index) = index {
+                let path = proof::inclusion_path(&leaves, index as usize)?;
+                serde_json::to_vec_pretty(&proof::InclusionProof {
+                    schema_version: 1,
+                    hash_alg: "blake3".into(),
+                    tree_size: tree.size,
+                    leaf_index: index,
+                    leaf_hash: hex::encode(leaves[index as usize]),
+                    root: hex::encode(tree.root()),
+                    path: proof::encode_path(&path),
+                })?
+            } else if let Some(old_size) = old_size {
+                let path = proof::consistency_path(&leaves, old_size)?;
+                let old_root = proof::root_of(&leaves[..old_size as usize]);
+                serde_json::to_vec_pretty(&proof::ConsistencyProof {
+                    schema_version: 1,
+                    hash_alg: "blake3".into(),
+                    old_size,
+                    new_size: tree.size,
+                    old_root: hex::encode(old_root),
+                    new_root: hex::encode(tree.root()),
+                    path: proof::encode_path(&path),
+                })?
+            } else {
+                anyhow::bail!("provide --index or --old-size");
+            };
+            if let Some(path) = out {
+                fs::write(path, json)?;
+            } else {
+                std::io::stdout().write_all(&json)?;
+                println!();
+            }
+            Ok(())
+        }
+        Commands::VerifyProof {
+            proof: proof_path,
+            root,
+            old_root,
+        } => {
+            let bytes = fs::read(&proof_path)?;
+            if let Ok(inclusion) = serde_json::from_slice::<proof::InclusionProof>(&bytes) {
+                ensure!(
+                    inclusion.schema_version == 1 && inclusion.hash_alg == "blake3",
+                    "unsupported proof"
+                );
+                let expected = root.unwrap_or(inclusion.root.clone());
+                proof::verify_inclusion(
+                    proof::parse_hash(&inclusion.leaf_hash)?,
+                    inclusion.leaf_index,
+                    inclusion.tree_size,
+                    &proof::decode_path(&inclusion.path)?,
+                    proof::parse_hash(&expected)?,
+                )?;
+                println!("inclusion proof valid");
+                return Ok(());
+            }
+            let consistency: proof::ConsistencyProof = serde_json::from_slice(&bytes)?;
+            ensure!(
+                consistency.schema_version == 1 && consistency.hash_alg == "blake3",
+                "unsupported proof"
+            );
+            proof::verify_consistency(
+                consistency.old_size,
+                consistency.new_size,
+                proof::parse_hash(&old_root.unwrap_or(consistency.old_root.clone()))?,
+                proof::parse_hash(&root.unwrap_or(consistency.new_root.clone()))?,
+                &proof::decode_path(&consistency.path)?,
+            )?;
+            println!("consistency proof valid");
+            Ok(())
+        }
+        Commands::VerifyWitness { receipt, pubkey } => {
+            let receipt = audit::witness::load_receipt(&receipt)?;
+            audit::witness::verify_receipt(&receipt, pubkey.as_deref())?;
+            println!("witness receipt valid");
+            Ok(())
+        }
+        Commands::CiphraBridge {
+            checkpoint,
+            pubkey,
+            out,
+        } => {
+            let transition = audit::ciphra::bridge(&checkpoint, pubkey.as_deref())?;
+            let json = serde_json::to_vec_pretty(&transition)?;
+            if let Some(path) = out {
+                fs::write(path, json)?;
+            } else {
+                std::io::stdout().write_all(&json)?;
+                println!();
+            }
+            Ok(())
+        }
     }
 }
 #[cfg(test)]

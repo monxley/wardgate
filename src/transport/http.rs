@@ -7,14 +7,44 @@ use axum::{
     Json, Router,
 };
 use futures_util::StreamExt;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{SocketAddr, ToSocketAddrs},
+    sync::Arc,
+};
 use url::Url;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 struct Proxy {
     upstream: Url,
     client: reqwest::Client,
     pipeline: Arc<dyn GatewayPipeline>,
+    auth_token: Option<Zeroizing<String>>,
+}
+
+pub fn token_matches(provided: &str, expected: &str) -> bool {
+    let left = blake3::hash(provided.as_bytes());
+    let right = blake3::hash(expected.as_bytes());
+    left.as_bytes()
+        .iter()
+        .zip(right.as_bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+fn pinned_client(upstream: &Url) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = upstream.host_str() {
+        if host.parse::<std::net::IpAddr>().is_err() {
+            let port = upstream.port_or_known_default().unwrap_or(80);
+            let addr = (host, port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("upstream DNS lookup returned no addresses"))?;
+            builder = builder.resolve(host, addr);
+        }
+    }
+    Ok(builder.build()?)
 }
 
 fn strip(headers: &mut HeaderMap) {
@@ -45,13 +75,21 @@ fn strip(headers: &mut HeaderMap) {
     }
 }
 pub fn router(upstream: Url, pipeline: Arc<dyn GatewayPipeline>) -> anyhow::Result<Router> {
-    router_with_sender(upstream, pipeline, |builder| builder.send())
+    router_with_auth(upstream, pipeline, None)
+}
+pub fn router_with_auth(
+    upstream: Url,
+    pipeline: Arc<dyn GatewayPipeline>,
+    auth_token: Option<Zeroizing<String>>,
+) -> anyhow::Result<Router> {
+    router_with_sender(upstream, pipeline, auth_token, |builder| builder.send())
 }
 
 /// Use a custom upstream transport while retaining the same proxy and SSE handling.
 pub fn router_with_sender<F>(
     upstream: Url,
     pipeline: Arc<dyn GatewayPipeline>,
+    auth_token: Option<Zeroizing<String>>,
     send: impl FnOnce(reqwest::RequestBuilder) -> F + Clone + Send + Sync + 'static,
 ) -> anyhow::Result<Router>
 where
@@ -61,13 +99,12 @@ where
         matches!(upstream.scheme(), "http" | "https"),
         "expected HTTP upstream"
     );
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = pinned_client(&upstream)?;
     let state = Proxy {
         upstream,
         client,
         pipeline,
+        auth_token,
     };
     Ok(Router::new().fallback(move |request: Request| forward(state, request, send)))
 }
@@ -75,8 +112,9 @@ pub async fn run(
     listen: SocketAddr,
     upstream: Url,
     pipeline: Arc<dyn GatewayPipeline>,
+    auth_token: Option<Zeroizing<String>>,
 ) -> anyhow::Result<()> {
-    let app = router(upstream, pipeline)?;
+    let app = router_with_auth(upstream, pipeline, auth_token)?;
     axum::serve(tokio::net::TcpListener::bind(listen).await?, app).await?;
     Ok(())
 }
@@ -90,6 +128,18 @@ where
     F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
 {
     let (mut parts, body) = request.into_parts();
+    if let Some(expected) = &state.auth_token {
+        let provided = parts
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !token_matches(provided, expected) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    parts.headers.remove("authorization");
     if !matches!(parts.method, Method::POST | Method::GET | Method::DELETE) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -127,6 +177,9 @@ where
     }
     let response = send(outgoing).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     let status = response.status();
+    if status.is_redirection() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
     let mut headers = response.headers().clone();
     strip(&mut headers);
     if status.is_success() {
@@ -193,8 +246,8 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
     let reader = StreamReader::new(body.into_data_stream().map(|r| r.map_err(Error::other)));
     let lines = FramedRead::new(reader, LinesCodec::new_with_max_length(LIMIT));
     Body::from_stream(futures_util::stream::try_unfold(
-        (lines, pipeline, session),
-        |(mut lines, pipeline, session)| async move {
+        (lines, pipeline, session, String::new()),
+        |(mut lines, pipeline, session, overlap)| async move {
             let mut event = String::new();
             let mut data = Vec::new();
             let mut size = 0;
@@ -217,10 +270,16 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
             if size == 0 {
                 return Ok(None);
             }
+            let mut next_overlap = overlap;
             if !data.is_empty() {
-                let filtered = pipeline
-                    .response_in(data.join("\n").into_bytes(), session.as_deref())
+                let (filtered, tail) = pipeline
+                    .response_overlap(
+                        data.join("\n").into_bytes(),
+                        session.as_deref(),
+                        &next_overlap,
+                    )
                     .map_err(Error::other)?;
+                next_overlap = tail;
                 for line in std::str::from_utf8(&filtered)
                     .map_err(Error::other)?
                     .split('\n')
@@ -231,7 +290,10 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
                 }
             }
             event.push('\n');
-            Ok(Some((Bytes::from(event), (lines, pipeline, session))))
+            Ok(Some((
+                Bytes::from(event),
+                (lines, pipeline, session, next_overlap),
+            )))
         },
     ))
 }
@@ -261,6 +323,7 @@ mod tests {
             require_sandbox: false,
             policy: PolicyEngine::from_yaml("version: 1\ntools: []").unwrap(),
             approval: Box::new(AutoDenyGate),
+            observe: false,
         };
         let (url, server) = match serve(upstream).await {
             Ok(pair) => pair,
@@ -297,6 +360,7 @@ mod tests {
             client: reqwest::Client::new(),
             upstream: "http://localhost/mcp".parse().unwrap(),
             pipeline: Arc::new(gate),
+            auth_token: None,
         };
         let post = |v: &Value| {
             forward(
@@ -334,6 +398,7 @@ mod tests {
                 "version: 1\ndefaults: {redact_secrets_in_responses: true}\ntools: []",
             )
             .unwrap(),
+            observe: false,
         };
         let chunks = [
             "data: hello\n\ndata: {\"x\":\"AKI",
@@ -346,5 +411,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out, "data: hello\n\ndata: {\"x\":\"[REDACTED:AWS]\"}\n\n");
+    }
+
+    #[test]
+    fn bearer_compare_is_length_safe() {
+        assert!(token_matches("secret-token", "secret-token"));
+        assert!(!token_matches("secret-token", "other-token"));
+        assert!(!token_matches("short", "secret-token"));
     }
 }

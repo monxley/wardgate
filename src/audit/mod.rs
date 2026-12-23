@@ -1,7 +1,11 @@
 pub mod checkpoint;
+pub mod ciphra;
 pub mod jcs;
 pub mod log;
 pub mod merkle;
+pub mod proof;
+pub mod sign;
+pub mod witness;
 
 use anyhow::{ensure, Result};
 pub use log::AuditLog;

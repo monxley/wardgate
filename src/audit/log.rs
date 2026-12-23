@@ -50,6 +50,35 @@ pub(super) fn replay(file: &File, anchor: Option<&Checkpoint>) -> Result<(Tree, 
         offset += n as u64;
     }
 }
+
+pub fn load_leaves(path: &Path) -> Result<(Tree, Vec<super::merkle::Hash>)> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut tree = Tree::default();
+    let mut leaves = Vec::new();
+    let mut line = vec![];
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok((tree, leaves));
+        }
+        ensure!(line.ends_with(b"\n"), "truncated audit tail");
+        let entry: AuditEntry = serde_json::from_slice(&line)
+            .with_context(|| format!("invalid audit line {}", tree.size + 1))?;
+        ensure!(
+            entry.seq == tree.size + 1
+                && entry.schema_version == 1
+                && entry.hash_alg == "blake3"
+                && entry.sig_alg == "ed25519",
+            "invalid audit entry"
+        );
+        let canonical = canonicalize(&serde_json::to_value(entry)?);
+        ensure!(canonical == line[..n - 1], "noncanonical audit entry");
+        leaves.push(super::merkle::leaf(&canonical));
+        tree.push(&canonical);
+    }
+}
 struct State {
     file: File,
     tree: Tree,

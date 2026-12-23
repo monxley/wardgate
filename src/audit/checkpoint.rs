@@ -14,6 +14,7 @@ pub struct Publisher {
     origin: String,
     pub path: Option<PathBuf>,
     sink: Option<String>,
+    witness: Option<(String, std::time::Duration)>,
 }
 pub struct Checkpoint {
     pub origin: String,
@@ -55,7 +56,16 @@ impl Publisher {
             origin,
             path,
             sink,
+            witness: None,
         })
+    }
+    pub fn with_witness(mut self, url: String, timeout: std::time::Duration) -> Result<Self> {
+        ensure!(
+            url::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
+            "invalid witness URL"
+        );
+        self.witness = Some((url, timeout));
+        Ok(self)
     }
     pub fn existing(&self) -> Result<Option<Checkpoint>> {
         if let Some(path) = &self.path {
@@ -118,7 +128,7 @@ impl Publisher {
                                         .build()?
                                         .post(url)
                                         .header("content-type", "text/plain; charset=utf-8")
-                                        .body(note)
+                                        .body(note.clone())
                                         .send()
                                         .await?;
                                     ensure!(
@@ -132,6 +142,15 @@ impl Publisher {
                         .map_err(|_| anyhow::anyhow!("checkpoint worker failed"))
                 })??;
             }
+        }
+        if let Some((url, timeout)) = &self.witness {
+            let parsed = Checkpoint {
+                origin: self.origin.clone(),
+                size: t.size,
+                root: t.root(),
+            };
+            let receipt = super::witness::WitnessReceipt::from_checkpoint_note(&note, &parsed);
+            super::witness::submit(url, &receipt, *timeout)?;
         }
         Ok(())
     }

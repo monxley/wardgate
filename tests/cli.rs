@@ -186,3 +186,93 @@ fn sandbox_paths_and_fail_closed() {
     assert_eq!(fs::read(path.join("ro")).unwrap(), b"hello");
     assert_eq!(fs::read(path.join("rw/test")).unwrap(), b"yes\n");
 }
+
+#[test]
+fn init_refuses_overwrite_without_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wardgate"));
+        cmd.current_dir(dir.path());
+        cmd
+    };
+    let first = cli()
+        .args(["init", "--preset", "filesystem"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert!(dir.path().join("policy.yaml").exists());
+    let second = cli().args(["init", "--preset", "github"]).output().unwrap();
+    assert!(!second.status.success());
+    let forced = cli()
+        .args(["init", "--preset", "github", "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "{forced:?}");
+    let yaml = fs::read_to_string(dir.path().join("policy.yaml")).unwrap();
+    assert!(yaml.contains("get_file_contents"));
+}
+
+#[test]
+fn proof_cli_round_trip_and_rejects_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wardgate"));
+        cmd.current_dir(dir.path());
+        cmd
+    };
+    assert!(cli()
+        .args(["keygen", "--out-dir", "."])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        path("policy"),
+        "version: 1\ndefaults: {action: allow}\ntools: []",
+    )
+    .unwrap();
+    let mut child = cli()
+        .args([
+            "wrap",
+            "--policy",
+            "policy",
+            "--audit-log",
+            "log",
+            "--",
+            "/bin/cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}
+"#,
+        )
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let proof = cli()
+        .args(["proof", "--log", "log", "--index", "0", "--out", "inc.json"])
+        .output()
+        .unwrap();
+    assert!(proof.status.success(), "{proof:?}");
+    assert!(cli()
+        .args(["verify-proof", "--proof", "inc.json"])
+        .status()
+        .unwrap()
+        .success());
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(path("inc.json")).unwrap()).unwrap();
+    value["path"].as_array_mut().unwrap().pop();
+    fs::write(path("inc.json"), serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(!cli()
+        .args(["verify-proof", "--proof", "inc.json"])
+        .status()
+        .unwrap()
+        .success());
+}

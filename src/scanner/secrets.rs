@@ -119,8 +119,14 @@ pub fn find(s: &str, key: &str, out: &mut Vec<Finding>) {
         else {
             continue;
         };
+        let decoded = String::from_utf8_lossy(&bytes);
         let mut matches = vec![];
-        direct(&String::from_utf8_lossy(&bytes), &mut matches);
+        direct(&decoded, &mut matches);
+        if matches.is_empty() {
+            if let Some(unescaped) = super::decode::percent_decode(&decoded) {
+                direct(&unescaped, &mut matches);
+            }
+        }
         if !matches.is_empty() {
             out.push(Finding {
                 kind: "BASE64",
