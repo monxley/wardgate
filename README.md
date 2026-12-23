@@ -3,165 +3,143 @@
 **Single-binary Rust security gateway and rootless Linux sandbox for AI agents and MCP servers.**
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
-[![Status](https://img.shields.io/badge/status-v0.1.0--dev-orange.svg)](#roadmap)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/version-0.1.0-orange.svg)](#benchmarks)
 
-Wardgate sits transparently between AI agents (IDE clients, autonomous workflows, orchestration runtimes) and local (`stdio`) or remote (`Streamable HTTP / SSE`) Model Context Protocol (MCP) servers. It enforces deterministic YAML policies, isolates local tool processes with Linux kernel primitives (`Landlock` + `seccomp-bpf`), redacts secret/PII leaks, and records every tool decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints**.
-
-> **Status:** Architecture finalized; `v0.1.0` implementation, attack test suite, and Criterion latency benchmarks are currently in active development.
-
----
-
-## Why Wardgate
-
-Production AI agents routinely receive direct access to filesystems, internal APIs, SQL databases, and credentials. Existing guardrails are usually heavy SaaS proxies or Python wrappers that add latency, lack OS-level isolation when an MCP server itself is compromised, and write plain text logs that can be silently altered or truncated.
-
-Wardgate is designed around four principles:
-- **Zero runtime dependencies:** one statically linkable Rust binary — no Kubernetes, no Docker daemon, no external database required.
-- **Fail-closed by default:** `default: deny`, precompiled matchers, and `--require-sandbox` enforcement on Linux.
-- **Kernel-enforced isolation:** local `stdio` MCP servers run inside `Landlock` + `seccomp-bpf` without `root`.
-- **Verifiable auditability:** tamper-evident RFC 6962 Merkle logs and C2SP-compatible signed checkpoints.
-
----
-
-## Architecture
+Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, supports approval gates, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints**. Initialization and tool discovery pass through.
 
 ```mermaid
 flowchart TD
-    A["AI Agent / IDE / MCP Client"] -->|"stdio JSON-RPC or Streamable HTTP/SSE"| B["1. Transport Proxy (tokio / hyper)"]
-    B --> C["2. Policy Engine & Quotas (YAML -> GlobSet / RegexSet)"]
-    C -->|"deny"| F["4. Merkle Audit Log (RFC 6962 + Ed25519 Checkpoint)"]
-    C -->|"allow / require_approval"| D["3. Leak & Exfil Scanner (pre-call & post-response)"]
-    D -->|"require_approval"| E["Approval Gate (CLI TTY / webhook)"]
-    E --> F
-    D --> F
-    F -->|"local stdio MCP"| G["Linux Sandbox Child Process (Landlock + seccomp-bpf + clean env)"]
-    F -->|"remote MCP"| H["Remote HTTP/SSE Upstream (host allowlist + SSRF block + TLS)"]
+    A["MCP Client / AI Agent"] -->|"stdio JSON-RPC or Streamable HTTP / SSE"| B["wardgate wrap / run"]
+    B --> C["Pre-Call Leak & Exfil Scanner"]
+    C --> D["Policy Engine & Quotas (YAML)"]
+    D -->|"deny"| G["Audit WAL (RFC 6962 BLAKE3 Merkle)"]
+    D -->|"require_approval"| E["Approval Gate"]
+    E --> G
+    D -->|"allow"| F["MCP Server (Landlock/seccomp child or HTTP upstream)"]
+    F --> H["JSON / SSE Response Redaction"]
+    H --> G
+    H --> A
+    G --> I["Ed25519 Signed Checkpoint (C2SP tlog-checkpoint)"]
 ```
 
-### Core Components
+## Quickstart
 
-1. **Transport Proxy (`stdio` & `Streamable HTTP / SSE`)**
-   Line-delimited JSON-RPC framing for local child servers (`wardgate wrap`) and reverse-proxying for remote MCP servers (`wardgate proxy`) with strict payload caps and timeouts.
-2. **Deterministic Policy Engine & Quotas**
-   Compiles `policy.yaml` once at startup into `GlobSet`, `RegexSet`, and host/CIDR matchers (`allow`, `deny`, `require_approval`), SSRF private-IP blocking, token-bucket rate limits, and hard per-session call/byte budgets. Target proxy overhead: `p50 < 0.5 ms`, `p99 < 2 ms` *(Criterion benchmarks will be published with `v0.1.0`)*.
-3. **Pre-Call & Post-Response Leak / Exfil Scanner**
-   Deterministic prefix and pattern detection (`Aho-Corasick` + `RegexSet`, with length/context-gated entropy as a secondary filter to avoid false positives on UUIDs and hashes) for API keys, JWTs, PEM blocks, PII, path traversal (`../`), and URL exfiltration. Sensitive response fragments are redacted before reaching the LLM context (`[REDACTED:SECRET_TYPE]`).
-4. **Rootless Linux Kernel Sandbox**
-   Applies `Landlock` LSM rules (read-only paths, read-write paths, allowed TCP ports), `seccomp-bpf` syscall filtering (optional shell execution block), and environment scrubbing to local MCP child processes.
-5. **Cryptographic Merkle Audit Log (`wardgate verify`)**
-   - Pure **RFC 6962** Merkle tree (no `prev_root` chaining inside leaves, no odd-node duplication — avoids CVE-2012-2459).
-   - Versioned domain separation via `BLAKE3::derive_key` (`"wardgate v1 audit leaf"`, `"wardgate v1 audit node"`).
-   - Canonical event serialization per **RFC 8785 (JCS)**; `args_hash` computed with `BLAKE3::keyed_hash` using a per-deployment key to prevent dictionary recovery of short paths or tokens.
-   - **Ed25519 Signed Checkpoints** in C2SP `tlog-checkpoint` format (`origin`, `tree_size`, `root_hash`, `timestamp_ns`) with optional external sink forwarding (`stdout` / `syslog` / `webhook`) and configurable `sync_mode: strict` (`fsync` on `deny` / `require_approval`).
-   - Forward-compatible metadata (`schema_version`, `hash_alg: "blake3"`, `sig_alg: "ed25519"`) designed for seamless alignment with [Ciphra](https://github.com/monxley/Ciphra) and post-quantum signatures (`ml-dsa-65`) in `v0.2`.
+Install from this checkout:
 
----
+```sh
+cargo install --locked --path .
+```
 
-## Example Policy (`policy.yaml`)
+Run the examples from the repository root. Try `stdio` on Unix with the included mock (the reply contains `hello [REDACTED:AWS]`):
+
+```sh
+echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}' \
+  | wardgate wrap --policy examples/echo.yaml -- /bin/sh -c "$(cat tests/integration/mock.sh)"
+```
+
+For Streamable HTTP and SSE, point the proxy at a running upstream and connect your client to `http://127.0.0.1:8787/mcp`:
+
+```sh
+wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp
+```
+
+## Policy
+
+Start with this `policy.yaml`. The first matching tool glob wins. A failed constraint denies the call. Payload limits count serialized arguments.
 
 ```yaml
 version: 1
-
 defaults:
   action: deny
-  max_calls_per_minute: 60
-  max_payload_bytes: 262144
+  max_calls: 100
+  max_payload_bytes: 4096
   redact_secrets_in_responses: true
-
-audit:
-  path: ./audit.jsonl
-  checkpoint_path: ./audit.checkpoint
-  sync_mode: strict          # strict | batched
-
-sandbox:
-  mode: enforce              # enforce | warn | off
-  read_only_paths: ["/usr", "/lib", "/etc/ssl", "./workspace"]
-  read_write_paths: ["./workspace/tmp"]
-  deny_exec_shells: true
-  allowed_tcp_ports: [443]
-
 tools:
-  - name: "fs_read*"
-    action: allow
-    constraints:
-      path_allow: ["./workspace/**"]
-      path_deny: ["**/.env*", "**/.ssh/**", "**/id_ed25519*"]
-
-  - name: "http_fetch"
-    action: allow
-    constraints:
-      domains_allow: ["api.github.com", "docs.rs"]
-      block_private_ips: true
-
-  - name: "sql_query"
-    action: require_approval
-    constraints:
-      arg_regex_deny: "(?i)\\b(DROP|TRUNCATE|ALTER|GRANT)\\b"
-
-  - name: "shell_exec"
-    action: deny
+  - {name: echo, action: allow}
 ```
 
-## Planned CLI Usage (`v0.1.0`)
+Validate before deployment:
 
-```bash
-# Wrap a local stdio MCP server with policy + Linux sandbox
-wardgate wrap --policy ./policy.yaml --require-sandbox -- npx -y @modelcontextprotocol/server-filesystem ./workspace
-
-# Reverse-proxy a remote Streamable HTTP / SSE MCP server
-wardgate proxy --policy ./policy.yaml --listen 127.0.0.1:8787 --upstream https://mcp.example.com
-
-# Validate policy syntax and catch overly permissive rules
-wardgate validate-policy ./policy.yaml
-
-# Offline integrity verification of audit log against a signed checkpoint
-wardgate verify --log ./audit.jsonl --checkpoint ./audit.checkpoint --pubkey ./audit.pub
+```sh
+wardgate validate-policy --policy policy.yaml
 ```
 
----
+See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. Use `--require-sandbox` to fail closed on Linux.
 
-## Threat Model & Boundaries
+## Signed audit
 
-| Threat | Mitigation in `v0.1.0` |
-|---|---|
-| Prompt injection attempting to read `~/.ssh`, `.env`, `/etc/shadow` | Policy `path_deny` + Linux `Landlock` filesystem restriction at the kernel level |
-| Secret exfiltration via `http_fetch`, URL query strings, or encoded payloads | `domains_allow` + private-IP SSRF block + pre-call leak/exfil scanner |
-| Tool responses leaking API keys or PII into LLM context | Post-response redaction (`[REDACTED:TYPE]`) before returning to the client |
-| Runaway agent loops / budget exhaustion | Token-bucket rate limits + hard per-session call and byte caps |
-| Log tampering or silent truncation | RFC 6962 `BLAKE3` Merkle tree + Ed25519 signed checkpoints + strict `fsync` mode |
+Generate keys once per deployment. Keep private keys at mode `0600` outside child sandbox grants. These flags work with both transports:
 
-**Explicit Non-Goals (`v0.1.0`):**
-- A local audit log without an external checkpoint anchor (syslog/webhook/remote verifier) cannot defend against an attacker who already holds host root access and the signing key.
-- Compromised Linux kernels and hardware side-channel attacks are out of scope.
-- Semantic LLM-based prompt classifiers are intentionally excluded from the hot path in `v0.1.0` to keep overhead deterministic and sub-millisecond.
+```sh
+wardgate keygen --out-dir keys --origin gateway.example
+wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
+  --audit-log audit.jsonl --deployment-key keys/deployment.key \
+  --signing-key keys/wardgate.key --checkpoint audit.checkpoint
+```
 
----
+After stopping the writer, verify a consistent log and checkpoint pair with a trusted copy of the public key:
 
-## Roadmap
+```sh
+wardgate verify --log audit.jsonl --checkpoint audit.checkpoint --pubkey keys/wardgate.pub
+```
 
-### `v0.1.0` (In Progress)
-- [ ] Single-binary `stdio` + `Streamable HTTP / SSE` JSON-RPC proxy
-- [ ] YAML Policy Engine (`GlobSet` / `RegexSet`), SSRF guard, quotas, and TTY/webhook approval gate
-- [ ] Pre/post secret & PII leak scanner (`Aho-Corasick` + `RegexSet`)
-- [ ] Rootless Linux sandbox (`Landlock` + `seccomp-bpf` + clean env)
-- [ ] RFC 6962 `BLAKE3` Merkle audit log + Ed25519 C2SP signed checkpoints + `wardgate verify`
-- [ ] Reproducible attack & exfiltration test suite (`25+` scenarios) + Criterion `p50`/`p99` benchmarks
-- [ ] `SECURITY.md`, Architecture Decision Records (`docs/adr/`), and GitHub Actions CI
+Add `--prev-checkpoint trusted.checkpoint` to check a previously retained prefix or `--root HEX` to pin a root.
+- Exit `0`: all supplied checks passed.
+- Exit `2`: verification failed (tampering, rollback, or invalid signature).
+- Exit `3`: truncated tail after a valid prefix.
 
-### `v0.2.0` (Planned)
-- [ ] Post-quantum checkpoint signatures (`ML-DSA-65` / `SLH-DSA`) and native audit sync with [Ciphra](https://github.com/monxley/Ciphra)
-- [ ] Standalone CLI inclusion & consistency proof generation/verification
-- [ ] External KMS/HSM signing backends and OpenTelemetry metrics export
+Use `--checkpoint-sink` to retain checkpoints independently. Avoid stdout sinks with `stdio` clients.
 
----
+### Cryptographic design highlights
 
-## Related Projects
+- Pure **RFC 6962 §2.1** Merkle tree (no `prev_root` chaining in leaves, no odd-node duplication — avoids CVE-2012-2459).
+- Domain-separated `BLAKE3::derive_key` (`empty` / `leaf` / `node`) and **RFC 8785 (JCS)** canonical serialization.
+- `args_hash = hex(blake3::keyed_hash(&deployment_key, jcs(args)))` to prevent dictionary recovery of short paths or arguments.
+- **Ed25519** C2SP `tlog-checkpoint` format with `0600` key handling, `zeroize::Zeroizing`, and monotonic `tree_size` verification.
+- Deterministic secret scanner (`aho-corasick` + `RegexSet`), with Shannon entropy used only as a length- and context-gated secondary filter.
 
-Part of the open-source security & systems engineering work at [github.com/monxley](https://github.com/monxley):
+## Benchmarks
+
+Local release measurements on Linux x86-64, AMD Ryzen 5 3600, Rust 1.100.1. Criterion used 30 samples, a 1 s warm-up, and 2 s measurement per benchmark.
+
+| Benchmark | Criterion point estimate |
+| --- | ---: |
+| `policy_eval_allow` | 544.14 ns |
+| `policy_eval_deny` | 406.75 ns |
+| `scanner_pre_call_clean` | 771.70 ns |
+| `scanner_post_response_redact` | 2.549 µs |
+| `audit_append_batched` | 6.248 µs |
+| `full_pipeline_tools_call` | **19.746 µs** |
+
+A separate run measured **p50 17.703 µs and p99 25.358 µs** using nearest ranks over 10,000 sequential calls after 100 warm-ups. The pipeline parses an allowed file read, scans and authorizes it, redacts a synthetic AWS key from the response, and appends two batched audit records. Transport, upstream execution, approval, and checkpoint signing are excluded. Results depend on host load and storage.
+
+```sh
+cargo bench --bench proxy_overhead -- --warm-up-time 1 --measurement-time 2 --sample-size 30
+WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
+```
+
+## Verification & ADRs
+
+Local test suite (`cargo test`): **70/70 passed** (22 unit tests, 42 attack-suite scenarios, 3 CLI tests covering Landlock/seccomp fail-closed and WAL recovery, and 3 integration tests with real subprocess `wardgate wrap` and HTTP/SSE sockets), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+
+Architecture Decision Records:
+- [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
+- [ADR 002 — Linux Landlock & seccomp sandbox](docs/adr/002-linux-landlock-seccomp.md)
+- [ADR 003 — Merkle audit log & Ciphra bridge](docs/adr/003-merkle-audit-log.md)
+
+## Security & Ciphra synergy
+
+Keep the gateway on the only path to the server. Protect HTTP access and retain independent checkpoints. A local log alone cannot protect against full host or signing-key compromise. See [SECURITY.md](SECURITY.md) for threat boundaries and vulnerability disclosure.
+
+[ADR 003](docs/adr/003-merkle-audit-log.md) describes a proposed `v0.2` bridge from signed `wardgate` roots to [Ciphra](https://github.com/monxley/Ciphra) audit chains, post-quantum signatures (`ML-DSA-65`), and inclusion proofs. `v0.1` uses `BLAKE3`, `Ed25519`, and full-log verification with forward-compatible `schema_version` / `hash_alg` / `sig_alg` fields.
+
+## Related projects
+
+Part of the open-source security and systems engineering work at [github.com/monxley](https://github.com/monxley):
 - **[Ciphra](https://github.com/monxley/Ciphra)** — Post-quantum encrypted database in Rust (`RND`/`DET`/`OPE`, `ML-KEM`/`ML-DSA`/`SLH-DSA`, Merkle audit over RocksDB).
 - **[Shoal](https://github.com/monxley/shoal)** — Post-quantum anonymous messenger (`PQXDH`, `ML-KEM-768`, Double Ratchet, stealth addressing, onion/Loopix routing).
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+Licensed under the [Apache License 2.0](LICENSE).

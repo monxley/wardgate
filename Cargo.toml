@@ -1,0 +1,47 @@
+[package]
+name = "wardgate"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+serde_yaml = "0.9"
+globset = "0.4"
+regex = "1"
+aho-corasick = "1"
+blake3 = "1"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+rand = "0.8"
+zeroize = "1"
+hex = "0.4"
+base64 = "0.22"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+ipnet = "2"
+libc = "0.2"
+async-trait = "0.1"
+tokio-util = {version = "0.7", features = ["codec","io"]}
+futures-util = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+
+[dev-dependencies]
+criterion = "0.5"
+tower = { version = "0.5", features = ["util"] }
+
+[[bench]]
+name = "proxy_overhead"
+harness = false

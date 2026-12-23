@@ -1,0 +1,8 @@
+version: 1
+defaults:
+  action: deny
+  max_calls: 100
+  max_payload_bytes: 4096
+  redact_secrets_in_responses: true
+tools:
+  - {name: echo, action: allow}

@@ -1,0 +1,28 @@
+version: 1
+# One quota per upstream session, shared fallback for stateless clients. Payload size counts serialized arguments.
+defaults:
+  action: deny
+  max_calls: 1000
+  max_payload_bytes: 65536
+  rate_per_second: 5
+  burst: 10
+  redact_secrets_in_responses: true
+# Include executable and runtime dependencies in read_only when wrapping.
+sandbox:
+  read_only: [/srv/data]
+  read_write: [/tmp/wardgate]
+  tcp_ports: [443]
+# First matching name glob wins. A failed constraint always denies.
+tools:
+  - name: "fs_read*"
+    action: allow
+    path_allow: ["/srv/data/**"]
+    path_deny: ["/srv/data/private", "/srv/data/private/**", "**/.env"]
+  - name: http_fetch
+    action: allow
+    domain_allow: ["example.org", "*.example.org"]
+  - name: sql_query
+    action: require_approval
+    args_deny: ['(?i)\b(drop|truncate)\b']
+  - name: shell_exec
+    action: deny
