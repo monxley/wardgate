@@ -183,6 +183,7 @@ impl AuditLog {
             rule_id: event.rule.into(),
             redacted_count: event.redacted,
             latency_us: event.latency_us,
+            client_id: event.client_id.into(),
         };
         let mut line = canonicalize(&serde_json::to_value(entry)?);
         line.push(b'\n');

@@ -20,7 +20,7 @@ static DECIMAL_HOST: LazyLock<Regex> =
 pub fn find(s: &str, out: &mut Vec<Finding>) {
     for m in PATH.find_iter(s) {
         out.push(Finding {
-            kind: "TRAVERSAL",
+            kind: "TRAVERSAL".into(),
             range: m.range(),
         });
     }
@@ -28,7 +28,7 @@ pub fn find(s: &str, out: &mut Vec<Finding>) {
         let h = m.as_str();
         if h.eq_ignore_ascii_case("localhost") || h.parse().is_ok_and(blocked_ip) {
             out.push(Finding {
-                kind: "SSRF",
+                kind: "SSRF".into(),
                 range: m.range(),
             });
         }
@@ -37,7 +37,7 @@ pub fn find(s: &str, out: &mut Vec<Finding>) {
         if let Ok(url) = Url::parse(m.as_str()) {
             if url.scheme() == "file" {
                 out.push(Finding {
-                    kind: "TRAVERSAL",
+                    kind: "TRAVERSAL".into(),
                     range: m.range(),
                 });
                 continue;
@@ -50,7 +50,7 @@ pub fn find(s: &str, out: &mut Vec<Finding>) {
                     || host.parse().is_ok_and(blocked_ip)
                 {
                     out.push(Finding {
-                        kind: "SSRF",
+                        kind: "SSRF".into(),
                         range: m.range(),
                     });
                 }
@@ -62,7 +62,7 @@ pub fn find(s: &str, out: &mut Vec<Finding>) {
         if let Some(ip) = parse_weird_ipv4(raw) {
             if blocked_ip(ip.into()) {
                 out.push(Finding {
-                    kind: "SSRF",
+                    kind: "SSRF".into(),
                     range: caps.get(0).unwrap().range(),
                 });
             }

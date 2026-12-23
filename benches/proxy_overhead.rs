@@ -29,6 +29,9 @@ tools:
         approval: Box::new(AutoDenyGate),
         audit: Some(AuditLog::open(&dir.path().join("wal"), None, None, false).unwrap()),
         observe: false,
+        metrics: Default::default(),
+        policy_path: None,
+        client_policies: Default::default(),
     };
     let args = json!({"path":"/srv/data/report.txt"});
     let denied = json!({"path":"/srv/data/.env"});
@@ -84,6 +87,7 @@ tools:
                     rule: "fs_read",
                     redacted: 0,
                     latency_us: 1,
+                    client_id: "",
                 })
                 .unwrap()
         })

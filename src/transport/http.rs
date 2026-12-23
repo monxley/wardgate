@@ -1,4 +1,5 @@
-use super::{process_in, Disposition, GatewayPipeline};
+use super::{process_as, Disposition, GatewayPipeline};
+use crate::identity::{AuthMatch, Authn};
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::Request,
@@ -19,7 +20,7 @@ struct Proxy {
     upstream: Url,
     client: reqwest::Client,
     pipeline: Arc<dyn GatewayPipeline>,
-    auth_token: Option<Zeroizing<String>>,
+    auth: Authn,
 }
 
 pub fn token_matches(provided: &str, expected: &str) -> bool {
@@ -82,14 +83,25 @@ pub fn router_with_auth(
     pipeline: Arc<dyn GatewayPipeline>,
     auth_token: Option<Zeroizing<String>>,
 ) -> anyhow::Result<Router> {
-    router_with_sender(upstream, pipeline, auth_token, |builder| builder.send())
+    let auth = match auth_token {
+        Some(token) => Authn::single(token),
+        None => Authn::none(),
+    };
+    router_with_authn(upstream, pipeline, auth)
+}
+pub fn router_with_authn(
+    upstream: Url,
+    pipeline: Arc<dyn GatewayPipeline>,
+    auth: Authn,
+) -> anyhow::Result<Router> {
+    router_with_sender(upstream, pipeline, auth, |builder| builder.send())
 }
 
 /// Use a custom upstream transport while retaining the same proxy and SSE handling.
 pub fn router_with_sender<F>(
     upstream: Url,
     pipeline: Arc<dyn GatewayPipeline>,
-    auth_token: Option<Zeroizing<String>>,
+    auth: Authn,
     send: impl FnOnce(reqwest::RequestBuilder) -> F + Clone + Send + Sync + 'static,
 ) -> anyhow::Result<Router>
 where
@@ -104,7 +116,7 @@ where
         upstream,
         client,
         pipeline,
-        auth_token,
+        auth,
     };
     Ok(Router::new().fallback(move |request: Request| forward(state, request, send)))
 }
@@ -114,7 +126,24 @@ pub async fn run(
     pipeline: Arc<dyn GatewayPipeline>,
     auth_token: Option<Zeroizing<String>>,
 ) -> anyhow::Result<()> {
-    let app = router_with_auth(upstream, pipeline, auth_token)?;
+    run_with_authn(
+        listen,
+        upstream,
+        pipeline,
+        match auth_token {
+            Some(token) => Authn::single(token),
+            None => Authn::none(),
+        },
+    )
+    .await
+}
+pub async fn run_with_authn(
+    listen: SocketAddr,
+    upstream: Url,
+    pipeline: Arc<dyn GatewayPipeline>,
+    auth: Authn,
+) -> anyhow::Result<()> {
+    let app = router_with_authn(upstream, pipeline, auth)?;
     axum::serve(tokio::net::TcpListener::bind(listen).await?, app).await?;
     Ok(())
 }
@@ -128,17 +157,22 @@ where
     F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
 {
     let (mut parts, body) = request.into_parts();
-    if let Some(expected) = &state.auth_token {
+    let auth = if state.auth.required() {
         let provided = parts
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
-        if !token_matches(provided, expected) {
-            return Err(StatusCode::UNAUTHORIZED);
+        match state.auth.authenticate(provided) {
+            Some(matched) => matched,
+            None => return Err(StatusCode::UNAUTHORIZED),
         }
-    }
+    } else {
+        AuthMatch::default()
+    };
+    state.pipeline.bind_client(&auth);
+    let client_id = (!auth.client_id.is_empty()).then_some(auth.client_id.as_str());
     parts.headers.remove("authorization");
     if !matches!(parts.method, Method::POST | Method::GET | Method::DELETE) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -169,7 +203,14 @@ where
         let bytes = to_bytes(body, 16 * 1024 * 1024)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        match process_in(state.pipeline.as_ref(), &bytes, session.as_deref()).await {
+        match process_as(
+            state.pipeline.as_ref(),
+            &bytes,
+            session.as_deref(),
+            client_id,
+        )
+        .await
+        {
             Disposition::Forward(data) => outgoing = outgoing.body(data),
             Disposition::Reply(value) => return Ok(Json(value).into_response()),
             Disposition::Drop => return Ok(StatusCode::ACCEPTED.into_response()),
@@ -185,11 +226,11 @@ where
     if status.is_success() {
         if delete {
             if let Some(id) = &session {
-                state.pipeline.session_closed(id)
+                state.pipeline.session_closed_for(client_id, id)
             }
         } else if post && session.is_none() {
             if let Some(id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                state.pipeline.session_opened(id);
+                state.pipeline.session_opened_for(client_id, id);
             }
         }
     }
@@ -324,6 +365,9 @@ mod tests {
             policy: PolicyEngine::from_yaml("version: 1\ntools: []").unwrap(),
             approval: Box::new(AutoDenyGate),
             observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
         };
         let (url, server) = match serve(upstream).await {
             Ok(pair) => pair,
@@ -360,7 +404,7 @@ mod tests {
             client: reqwest::Client::new(),
             upstream: "http://localhost/mcp".parse().unwrap(),
             pipeline: Arc::new(gate),
-            auth_token: None,
+            auth: Authn::none(),
         };
         let post = |v: &Value| {
             forward(
@@ -399,6 +443,9 @@ mod tests {
             )
             .unwrap(),
             observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
         };
         let chunks = [
             "data: hello\n\ndata: {\"x\":\"AKI",

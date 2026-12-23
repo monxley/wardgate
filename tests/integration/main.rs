@@ -216,7 +216,7 @@ async fn client(mock: Router, gate: Arc<Gateway>) -> Client {
                 http::router_with_sender(
                     "http://localhost/mcp".parse().unwrap(),
                     gate,
-                    None,
+                    wardgate::identity::Authn::none(),
                     move |builder| async move {
                         let req = builder.build()?;
                         let mut request = Request::builder()
@@ -247,6 +247,9 @@ async fn exercise(sse: bool) {
         require_sandbox: false,
         approval: Box::new(AutoDenyGate),
         observe: false,
+        metrics: Default::default(),
+        policy_path: None,
+        client_policies: Default::default(),
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();

@@ -33,6 +33,7 @@ impl Fixture {
                 rule: "test",
                 redacted: 0,
                 latency_us: 1,
+                client_id: "",
             })
             .unwrap();
             if tool == "first" {

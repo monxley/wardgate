@@ -34,6 +34,17 @@ fn sensitive(name: &str) -> bool {
             "DATABASE_URL" | "CONNECTION_STRING" | "PRIVATE_KEY"
         )
 }
+pub fn seccomp_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        seccomp::prepare().is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow::Result<()> {
     cmd.env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| !sensitive(&k.to_string_lossy())));

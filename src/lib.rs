@@ -1,7 +1,11 @@
+pub mod admin;
 pub mod approval;
 pub mod audit;
+pub mod doctor;
+pub mod identity;
 pub mod init;
 pub mod inspect;
+pub mod metrics;
 pub mod policy;
 pub mod sandbox;
 pub mod scanner;
