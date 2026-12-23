@@ -5,8 +5,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+const CLOCK_SKEW_MS: u64 = 5_000;
 
 pub struct Quota {
     remaining: Option<u64>,
@@ -17,6 +19,12 @@ struct Bucket {
     capacity: f64,
     tokens: f64,
     last: Instant,
+    last_unix_ms: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BucketSnap {
+    pub tokens: f64,
+    pub last_unix_ms: u64,
 }
 impl Quota {
     pub fn new(max_calls: Option<u64>, rate: Option<u32>, burst: Option<u32>) -> Self {
@@ -29,6 +37,7 @@ impl Quota {
                     capacity,
                     tokens: capacity,
                     last: Instant::now(),
+                    last_unix_ms: unix_ms(),
                 }
             }),
         }
@@ -36,12 +45,37 @@ impl Quota {
     pub fn remaining(&self) -> Option<u64> {
         self.remaining
     }
+    pub fn bucket_snap(&self) -> Option<BucketSnap> {
+        self.bucket.as_ref().map(|b| BucketSnap {
+            tokens: b.tokens,
+            last_unix_ms: b.last_unix_ms,
+        })
+    }
     pub fn restore_remaining(&mut self, remaining: Option<u64>, max_calls: Option<u64>) {
         self.remaining = match (remaining, max_calls) {
             (Some(left), Some(max)) => Some(left.min(max)),
             (None, max) => max,
             (left, None) => left,
         };
+    }
+    pub fn restore_bucket(&mut self, snap: Option<&BucketSnap>) {
+        let Some(bucket) = &mut self.bucket else {
+            return;
+        };
+        let Some(snap) = snap else {
+            return;
+        };
+        let now = unix_ms();
+        // Clock moved backwards or jumped: do not mint tokens from a future stamp.
+        let last = if snap.last_unix_ms > now.saturating_add(CLOCK_SKEW_MS) {
+            now
+        } else {
+            snap.last_unix_ms.min(now)
+        };
+        let elapsed = now.saturating_sub(last) as f64 / 1000.0;
+        bucket.tokens = (snap.tokens.max(0.0) + elapsed * bucket.rate).min(bucket.capacity);
+        bucket.last = Instant::now();
+        bucket.last_unix_ms = now;
     }
     pub fn take(&mut self) -> bool {
         self.take_at(Instant::now())
@@ -54,6 +88,7 @@ impl Quota {
             b.tokens = (b.tokens + now.saturating_duration_since(b.last).as_secs_f64() * b.rate)
                 .min(b.capacity);
             b.last = now;
+            b.last_unix_ms = unix_ms();
             if b.tokens < 1.0 {
                 return false;
             }
@@ -66,10 +101,36 @@ impl Quota {
     }
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Snapshot {
+    #[serde(default)]
+    schema_version: u8,
     default_remaining: Option<u64>,
     sessions: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_bucket: Option<BucketSnap>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    session_buckets: HashMap<String, BucketSnap>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    clients: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    client_buckets: HashMap<String, BucketSnap>,
+}
+
+pub struct LoadedQuota {
+    pub default_remaining: Option<u64>,
+    pub sessions: HashMap<String, u64>,
+    pub default_bucket: Option<BucketSnap>,
+    pub session_buckets: HashMap<String, BucketSnap>,
+    pub clients: HashMap<String, u64>,
+    pub client_buckets: HashMap<String, BucketSnap>,
 }
 
 pub struct QuotaStore {
@@ -85,22 +146,52 @@ impl QuotaStore {
             path: path.to_path_buf(),
         })
     }
-    pub fn load(&self) -> Result<(Option<u64>, HashMap<String, u64>)> {
+    pub fn load(&self) -> Result<LoadedQuota> {
         if !self.path.try_exists()? {
-            return Ok((None, HashMap::new()));
+            return Ok(LoadedQuota {
+                default_remaining: None,
+                sessions: HashMap::new(),
+                default_bucket: None,
+                session_buckets: HashMap::new(),
+                clients: HashMap::new(),
+                client_buckets: HashMap::new(),
+            });
         }
-        let snap: Snapshot = serde_json::from_slice(&fs::read(&self.path)?)
-            .with_context(|| format!("invalid quota state {}", self.path.display()))?;
-        Ok((snap.default_remaining, snap.sessions))
+        let bytes = fs::read(&self.path)?;
+        let snap: Snapshot = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "invalid quota state {}; refusing to start with a corrupt budget file",
+                self.path.display()
+            )
+        })?;
+        if let Some(bucket) = &snap.default_bucket {
+            ensure_bucket(bucket)?;
+        }
+        for bucket in snap
+            .session_buckets
+            .values()
+            .chain(snap.client_buckets.values())
+        {
+            ensure_bucket(bucket)?;
+        }
+        Ok(LoadedQuota {
+            default_remaining: snap.default_remaining,
+            sessions: snap.sessions,
+            default_bucket: snap.default_bucket,
+            session_buckets: snap.session_buckets,
+            clients: snap.clients,
+            client_buckets: snap.client_buckets,
+        })
     }
-    pub fn save(
-        &self,
-        default_remaining: Option<u64>,
-        sessions: &HashMap<String, u64>,
-    ) -> Result<()> {
+    pub fn save(&self, loaded: &LoadedQuota) -> Result<()> {
         let snap = Snapshot {
-            default_remaining,
-            sessions: sessions.clone(),
+            schema_version: 2,
+            default_remaining: loaded.default_remaining,
+            sessions: loaded.sessions.clone(),
+            default_bucket: loaded.default_bucket.clone(),
+            session_buckets: loaded.session_buckets.clone(),
+            clients: loaded.clients.clone(),
+            client_buckets: loaded.client_buckets.clone(),
         };
         let dir = self
             .path
@@ -113,6 +204,14 @@ impl QuotaStore {
         tmp.persist(&self.path)?;
         Ok(())
     }
+}
+
+fn ensure_bucket(bucket: &BucketSnap) -> Result<()> {
+    anyhow::ensure!(
+        bucket.tokens.is_finite() && bucket.tokens >= 0.0,
+        "invalid persisted rate-limit bucket"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,9 +242,39 @@ mod tests {
         let store = QuotaStore::open(&tmp.path().join("quota.json")).unwrap();
         let mut sessions = HashMap::new();
         sessions.insert("a".into(), 2);
-        store.save(Some(7), &sessions).unwrap();
-        let (remaining, loaded) = store.load().unwrap();
-        assert_eq!(remaining, Some(7));
-        assert_eq!(loaded.get("a"), Some(&2));
+        store
+            .save(&LoadedQuota {
+                default_remaining: Some(7),
+                sessions,
+                default_bucket: Some(BucketSnap {
+                    tokens: 0.0,
+                    last_unix_ms: unix_ms(),
+                }),
+                session_buckets: HashMap::new(),
+                clients: HashMap::new(),
+                client_buckets: HashMap::new(),
+            })
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.default_remaining, Some(7));
+        assert_eq!(loaded.sessions.get("a"), Some(&2));
+        assert_eq!(loaded.default_bucket.as_ref().map(|b| b.tokens), Some(0.0));
+    }
+    #[test]
+    fn corrupt_state_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("quota.json");
+        fs::write(&path, b"{not json").unwrap();
+        let store = QuotaStore::open(&path).unwrap();
+        assert!(store.load().is_err());
+    }
+    #[test]
+    fn future_clock_does_not_mint_tokens() {
+        let mut q = Quota::new(None, Some(1), Some(1));
+        q.restore_bucket(Some(&BucketSnap {
+            tokens: 0.0,
+            last_unix_ms: unix_ms() + 60_000,
+        }));
+        assert!(!q.take());
     }
 }

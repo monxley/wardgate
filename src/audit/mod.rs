@@ -4,8 +4,10 @@ pub mod jcs;
 pub mod log;
 pub mod merkle;
 pub mod proof;
+pub mod report;
 pub mod sign;
 pub mod witness;
+pub mod witness_server;
 
 use anyhow::{ensure, Result};
 pub use log::AuditLog;
@@ -34,6 +36,8 @@ pub struct AuditEntry {
     pub rule_id: String,
     pub redacted_count: usize,
     pub latency_us: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
 }
 pub struct Event<'a> {
     pub session: &'a str,
@@ -44,8 +48,9 @@ pub struct Event<'a> {
     pub rule: &'a str,
     pub redacted: usize,
     pub latency_us: u64,
+    pub client_id: &'a str,
 }
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

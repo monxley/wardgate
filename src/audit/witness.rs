@@ -13,6 +13,12 @@ pub struct WitnessReceipt {
     pub hash_alg: String,
     pub sig_alg: String,
     pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witnessed_at_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_note: Option<String>,
 }
 
 impl WitnessReceipt {
@@ -26,6 +32,9 @@ impl WitnessReceipt {
             hash_alg: "blake3".into(),
             sig_alg: "ed25519".into(),
             checkpoint: note.to_owned(),
+            witness_id: None,
+            witnessed_at_ns: None,
+            witness_note: None,
         }
     }
 }
@@ -60,6 +69,42 @@ pub fn verify_receipt(receipt: &WitnessReceipt, pubkey: Option<&Path>) -> Result
         "witness receipt does not match checkpoint"
     );
     Ok(parsed)
+}
+
+pub fn verify_receipts(
+    receipts: &[WitnessReceipt],
+    pubkey: Option<&Path>,
+    min_witnesses: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        min_witnesses > 0 && receipts.len() >= min_witnesses,
+        "need at least {min_witnesses} witness receipts"
+    );
+    let mut origin = None;
+    let mut size = None;
+    let mut root = None;
+    let mut ids = std::collections::BTreeSet::new();
+    for receipt in receipts {
+        let parsed = verify_receipt(receipt, pubkey)?;
+        if let Some(expected) = &origin {
+            anyhow::ensure!(
+                expected == &parsed.origin
+                    && size == Some(parsed.size)
+                    && root == Some(parsed.root),
+                "witness receipts disagree"
+            );
+        } else {
+            origin = Some(parsed.origin);
+            size = Some(parsed.size);
+            root = Some(parsed.root);
+        }
+        let id = receipt
+            .witness_id
+            .clone()
+            .unwrap_or_else(|| receipt.origin.clone());
+        anyhow::ensure!(ids.insert(id), "duplicate witness identity");
+    }
+    Ok(())
 }
 
 pub fn submit(url: &str, receipt: &WitnessReceipt, timeout: Duration) -> Result<()> {

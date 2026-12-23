@@ -4,7 +4,7 @@ on:
     tags:
       - "v*"
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,6 +16,8 @@ jobs:
             artifact: wardgate-linux-x86_64
           - target: aarch64-unknown-linux-gnu
             artifact: wardgate-linux-aarch64
+          - target: x86_64-unknown-linux-musl
+            artifact: wardgate-linux-x86_64-musl
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
@@ -24,6 +26,9 @@ jobs:
       - name: Install aarch64 linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -46,8 +51,18 @@ jobs:
           merge-multiple: true
       - name: Write SHA256SUMS
         working-directory: dist
-        run: sha256sum wardgate-linux-x86_64 wardgate-linux-aarch64 | tee SHA256SUMS
+        run: sha256sum wardgate-linux-x86_64 wardgate-linux-aarch64 wardgate-linux-x86_64-musl | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: SHA256SUMS
           path: dist/SHA256SUMS
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/wardgate-linux-x86_64
+            dist/wardgate-linux-aarch64
+            dist/wardgate-linux-x86_64-musl
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true

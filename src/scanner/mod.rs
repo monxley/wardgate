@@ -1,57 +1,120 @@
 mod decode;
 mod exfil;
 mod secrets;
+use crate::policy::schema::{compile_secret_regex, Defaults};
+use anyhow::Result;
+use regex::Regex;
 use serde_json::Value;
-#[derive(Debug)]
+use std::borrow::Cow;
+
+#[derive(Debug, Clone)]
 pub struct Finding {
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     pub range: std::ops::Range<usize>,
 }
-pub fn scan(s: &str) -> Vec<Finding> {
-    let mut out = vec![];
-    scan_into(s, "", &mut out);
-    out
+
+#[derive(Clone, Default)]
+pub struct SecretConfig {
+    patterns: Vec<(String, Regex)>,
+    allowlist: Vec<(Regex, Vec<String>)>,
 }
-fn scan_into(s: &str, key: &str, out: &mut Vec<Finding>) {
+
+impl SecretConfig {
+    pub fn from_defaults(defaults: &Defaults) -> Result<Self> {
+        let mut patterns = Vec::new();
+        for p in &defaults.secret_patterns {
+            patterns.push((p.name.clone(), compile_secret_regex(&p.pattern)?));
+        }
+        let mut allowlist = Vec::new();
+        for a in &defaults.secret_allowlist {
+            allowlist.push((compile_secret_regex(&a.pattern)?, a.tools.clone()));
+        }
+        Ok(Self {
+            patterns,
+            allowlist,
+        })
+    }
+    fn extra_hits(&self, s: &str, out: &mut Vec<Finding>) {
+        for (name, re) in &self.patterns {
+            for m in re.find_iter(s) {
+                out.push(Finding {
+                    kind: Cow::Owned(name.clone()),
+                    range: m.range(),
+                });
+            }
+        }
+    }
+    fn suppressed(&self, tool: &str, text: &str) -> bool {
+        self.allowlist.iter().any(|(re, tools)| {
+            (tools.is_empty() || tools.iter().any(|t| t == tool)) && re.is_match(text)
+        })
+    }
+    pub fn filter(&self, tool: &str, source: &str, hits: Vec<Finding>) -> Vec<Finding> {
+        hits.into_iter()
+            .filter(|h| {
+                let matched = source.get(h.range.clone()).unwrap_or(source);
+                !self.suppressed(tool, matched) && !self.suppressed(tool, source)
+            })
+            .collect()
+    }
+}
+
+pub fn scan(s: &str) -> Vec<Finding> {
+    scan_with(s, &SecretConfig::default())
+}
+pub fn scan_with(s: &str, extra: &SecretConfig) -> Vec<Finding> {
+    let mut out = vec![];
+    scan_into(s, "", extra, &mut out);
+    extra.filter("", s, out)
+}
+fn scan_into(s: &str, key: &str, extra: &SecretConfig, out: &mut Vec<Finding>) {
     secrets::find(s, key, out);
+    extra.extra_hits(s, out);
     exfil::find(s, out);
     if let Some(decoded) = decode::percent_decode(s) {
         secrets::find(&decoded, key, out);
+        extra.extra_hits(&decoded, out);
         exfil::find(&decoded, out);
         if let Some(again) = decode::percent_decode(&decoded) {
             secrets::find(&again, key, out);
+            extra.extra_hits(&again, out);
             exfil::find(&again, out);
         }
     }
     if let Some(bytes) = decode::hex_decode(s) {
         let decoded = String::from_utf8_lossy(&bytes);
         secrets::find(&decoded, key, out);
+        extra.extra_hits(&decoded, out);
         exfil::find(&decoded, out);
     }
 }
 pub fn pre_call(v: &Value) -> Vec<Finding> {
+    pre_call_with(v, "", &SecretConfig::default())
+}
+pub fn pre_call_with(v: &Value, tool: &str, extra: &SecretConfig) -> Vec<Finding> {
     fn visit(
         v: &Value,
         key: &str,
+        extra: &SecretConfig,
         out: &mut Vec<Finding>,
         joined: &mut String,
         strings: &mut usize,
     ) {
         match v {
             Value::String(s) => {
-                scan_into(s, key, out);
+                scan_into(s, key, extra, out);
                 joined.push_str(s);
                 *strings += 1;
             }
             Value::Object(o) => {
                 for (k, v) in o {
-                    out.extend(scan(k));
-                    visit(v, k, out, joined, strings);
+                    scan_into(k, "", extra, out);
+                    visit(v, k, extra, out, joined, strings);
                 }
             }
             Value::Array(a) => {
                 for item in a {
-                    visit(item, key, out, joined, strings);
+                    visit(item, key, extra, out, joined, strings);
                 }
             }
             _ => (),
@@ -60,18 +123,22 @@ pub fn pre_call(v: &Value) -> Vec<Finding> {
     let mut out = vec![];
     let mut joined = String::new();
     let mut strings = 0;
-    visit(v, "", &mut out, &mut joined, &mut strings);
+    visit(v, "", extra, &mut out, &mut joined, &mut strings);
     if strings > 1 && joined.len() >= 16 {
-        scan_into(&joined, "", &mut out);
+        scan_into(&joined, "", extra, &mut out);
     }
-    out
+    extra.filter(tool, &joined, out)
 }
-fn replace(s: &mut String, key: &str) -> usize {
+fn replace_with(s: &mut String, key: &str, extra: &SecretConfig) -> usize {
     let mut hits = vec![];
     secrets::find(s, key, &mut hits);
+    extra.extra_hits(s, &mut hits);
+    hits = extra.filter("", s, hits);
     if hits.is_empty() {
         if let Some(decoded) = decode::percent_decode(s) {
             secrets::find(&decoded, key, &mut hits);
+            extra.extra_hits(&decoded, &mut hits);
+            hits = extra.filter("", &decoded, hits);
             if !hits.is_empty() {
                 *s = "[REDACTED:ENCODED]".into();
                 return 1;
@@ -96,15 +163,18 @@ fn replace(s: &mut String, key: &str) -> usize {
     count
 }
 pub fn redact(v: &mut Value) -> usize {
-    fn visit(v: &mut Value, key: &str) -> usize {
+    redact_with(v, &SecretConfig::default())
+}
+pub fn redact_with(v: &mut Value, extra: &SecretConfig) -> usize {
+    fn visit(v: &mut Value, key: &str, extra: &SecretConfig) -> usize {
         match v {
-            Value::String(s) => replace(s, key),
-            Value::Array(a) => a.iter_mut().map(|x| visit(x, key)).sum(),
+            Value::String(s) => replace_with(s, key, extra),
+            Value::Array(a) => a.iter_mut().map(|x| visit(x, key, extra)).sum(),
             Value::Object(o) => {
                 let mut count = 0;
                 for (mut k, mut val) in std::mem::take(o) {
-                    count += visit(&mut val, &k);
-                    count += replace(&mut k, "");
+                    count += visit(&mut val, &k, extra);
+                    count += replace_with(&mut k, "", extra);
                     o.insert(k, val);
                 }
                 count
@@ -112,25 +182,34 @@ pub fn redact(v: &mut Value) -> usize {
             _ => 0,
         }
     }
-    visit(v, "")
+    visit(v, "", extra)
 }
 pub fn response(bytes: Vec<u8>) -> anyhow::Result<(Vec<u8>, usize)> {
     response_with_overlap(bytes, "")
 }
 pub fn response_with_overlap(bytes: Vec<u8>, overlap: &str) -> anyhow::Result<(Vec<u8>, usize)> {
+    response_with_overlap_cfg(bytes, overlap, &SecretConfig::default())
+}
+pub fn response_with_overlap_cfg(
+    bytes: Vec<u8>,
+    overlap: &str,
+    extra: &SecretConfig,
+) -> anyhow::Result<(Vec<u8>, usize)> {
     if !overlap.is_empty() {
         let mut joined = overlap.to_owned();
         joined.push_str(&String::from_utf8_lossy(&bytes));
-        if !scan(&joined).is_empty() && scan(&String::from_utf8_lossy(&bytes)).is_empty() {
+        if !scan_with(&joined, extra).is_empty()
+            && scan_with(&String::from_utf8_lossy(&bytes), extra).is_empty()
+        {
             if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
-                let count = redact(&mut v).max(1);
+                let count = redact_with(&mut v, extra).max(1);
                 return Ok((serde_json::to_vec(&v)?, count));
             }
             return Ok((b"[REDACTED:SPLIT]".to_vec(), 1));
         }
     }
     if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
-        let count = redact(&mut v);
+        let count = redact_with(&mut v, extra);
         return Ok((
             if count == 0 {
                 bytes
@@ -141,7 +220,7 @@ pub fn response_with_overlap(bytes: Vec<u8>, overlap: &str) -> anyhow::Result<(V
         ));
     }
     let mut s = String::from_utf8(bytes)?;
-    let count = replace(&mut s, "");
+    let count = replace_with(&mut s, "", extra);
     Ok((s.into_bytes(), count))
 }
 pub fn tail_overlap(bytes: &[u8]) -> String {

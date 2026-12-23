@@ -32,7 +32,7 @@ v0.2 keeps the v1 leaf bytes, BLAKE3 domains, Ed25519 C2SP notes and `schema_ver
 
 RFC 6962 inclusion and consistency proofs are generated from a replay of the WAL (`wardgate proof`) and checked independently (`wardgate verify-proof`). Verification rejects truncated paths, flipped sibling hashes and size rollback.
 
-An optional `--witness` URL receives a JSON receipt containing the signed checkpoint note, origin, size and root. `wardgate verify-witness` checks the receipt against a pinned public key. Delivery uses an explicit timeout and fails closed. A witness is an external anchor, not a consensus protocol.
+An optional `--witness` URL receives a JSON receipt containing the signed checkpoint note, origin, size and root. `wardgate verify-witness` checks the receipt against a pinned public key. Delivery uses an explicit timeout and fails closed. A witness is an external anchor, not a consensus protocol. v0.3 adds `wardgate witness-server` and `--min-witnesses`; see ADR 004.
 
 ## Ciphra / ML-DSA-65 boundary
 

@@ -276,3 +276,68 @@ fn proof_cli_round_trip_and_rejects_truncation() {
         .unwrap()
         .success());
 }
+
+#[test]
+fn policy_test_explain_and_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("policy.yaml"),
+        "version: 1\ntools: [{name: echo, action: allow}, {name: shell_exec, action: deny}]",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("cases.json"),
+        r#"[{"name":"allow-echo","tool":"echo","arguments":{},"expect":"allow"},{"name":"deny-shell","tool":"shell_exec","arguments":{},"expect":"deny"}]"#,
+    )
+    .unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wardgate"));
+        cmd.current_dir(dir.path());
+        cmd
+    };
+    let test = cli()
+        .args([
+            "policy",
+            "test",
+            "--policy",
+            "policy.yaml",
+            "--cases",
+            "cases.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(test.status.success(), "{test:?}");
+    let explain = cli()
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            "policy.yaml",
+            "--tool",
+            "shell_exec",
+            "--args",
+            "{}",
+        ])
+        .output()
+        .unwrap();
+    assert!(explain.status.success(), "{explain:?}");
+    assert!(String::from_utf8_lossy(&explain.stdout).contains("shell_exec"));
+    fs::write(
+        dir.path().join("next.yaml"),
+        "version: 1\ntools: [{name: echo, action: allow}, {name: shell_exec, action: allow}]",
+    )
+    .unwrap();
+    let diff = cli()
+        .args([
+            "policy",
+            "diff",
+            "--old",
+            "policy.yaml",
+            "--new",
+            "next.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert!(diff.status.success(), "{diff:?}");
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("Widened"));
+}

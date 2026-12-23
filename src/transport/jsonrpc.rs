@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 #[derive(Debug)]
 pub struct Call {
     pub session: Option<String>,
+    pub client_id: Option<String>,
     pub id: Option<Value>,
     pub request: ApprovalRequest,
 }
@@ -56,6 +57,7 @@ pub fn inspect(message: &Value) -> Result<Option<Call>, Value> {
     };
     Ok(Some(Call {
         session: None,
+        client_id: None,
         id,
         request: ApprovalRequest {
             tool: tool.into(),

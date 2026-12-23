@@ -1,5 +1,6 @@
+use crate::audit::jcs::canonicalize;
 use crate::policy::schema::ToolsListMode;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
@@ -22,9 +23,28 @@ pub struct ToolsListFinding {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_hash: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PinFile {
-    tools: BTreeMap<String, String>,
+    #[serde(default)]
+    schema_version: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hash_alg: String,
+    tools: BTreeMap<String, PinValue>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PinValue {
+    Description(String),
+    Entry(PinEntry),
 }
 
 pub fn inspect_response(
@@ -102,20 +122,73 @@ fn inspect_tools(
             }
         }
         if let Some(pin) = &pinned {
-            match pin.tools.get(name) {
-                Some(expected) if expected != description => findings.push(ToolsListFinding {
+            if pin_drift(pin, name, tool) {
+                findings.push(ToolsListFinding {
                     rule: "tools_list_drift",
                     detail: name.to_owned(),
-                }),
-                None if !pin.tools.is_empty() => findings.push(ToolsListFinding {
-                    rule: "tools_list_drift",
-                    detail: name.to_owned(),
-                }),
-                _ => {}
+                });
+            }
+        }
+    }
+    if let Some(pin) = &pinned {
+        if !pin.tools.is_empty() {
+            for name in pin.tools.keys() {
+                if !tools
+                    .iter()
+                    .any(|t| t.get("name").and_then(Value::as_str) == Some(name.as_str()))
+                {
+                    findings.push(ToolsListFinding {
+                        rule: "tools_list_drift",
+                        detail: name.clone(),
+                    });
+                }
             }
         }
     }
     Ok(findings)
+}
+
+fn pin_drift(pin: &PinFile, name: &str, tool: &Value) -> bool {
+    match pin.tools.get(name) {
+        None => !pin.tools.is_empty(),
+        Some(PinValue::Description(expected)) => {
+            expected
+                != tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+        }
+        Some(PinValue::Entry(entry)) => {
+            if let Some(expected) = &entry.description {
+                if expected
+                    != tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                {
+                    return true;
+                }
+            }
+            if let Some(expected) = &entry.schema_hash {
+                return schema_hash(tool) != *expected;
+            }
+            pin.schema_version >= 2
+                && schema_hash(tool) != entry.schema_hash.clone().unwrap_or_default()
+        }
+    }
+}
+
+pub fn schema_hash(tool: &Value) -> String {
+    let canonical = canonicalize(&serde_json::json!({
+        "name": tool.get("name").cloned().unwrap_or(Value::Null),
+        "description": tool.get("description").cloned().unwrap_or(Value::Null),
+        "inputSchema": tool
+            .get("inputSchema")
+            .or_else(|| tool.get("input_schema"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    }));
+    blake3::hash(&canonical).to_hex().to_string()
 }
 
 fn load_pin(path: &str) -> Result<PinFile> {
@@ -136,11 +209,85 @@ pub fn suspicious_unicode(s: &str) -> bool {
     })
 }
 
+pub fn tools_from_list(value: &Value) -> Result<Vec<Value>> {
+    if let Some(tools) = value.pointer("/result/tools").and_then(Value::as_array) {
+        return Ok(tools.clone());
+    }
+    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
+        return Ok(tools.clone());
+    }
+    anyhow::bail!("expected tools/list result or {{\"tools\":[...]}}");
+}
+
+pub fn pin_from_tools(tools: &[Value]) -> PinFileOut {
+    let mut map = BTreeMap::new();
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        map.insert(
+            name.to_owned(),
+            PinEntry {
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                schema_hash: Some(schema_hash(tool)),
+            },
+        );
+    }
+    PinFileOut {
+        schema_version: 2,
+        hash_alg: "blake3".into(),
+        tools: map,
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PinFileOut {
+    pub schema_version: u8,
+    pub hash_alg: String,
+    pub tools: BTreeMap<String, PinEntry>,
+}
+
+pub fn write_pin_file(path: &Path, pin: &PinFileOut) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(pin)?)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn verify_pin_file(pin_path: &Path, list: &Value) -> Result<()> {
+    let pin = load_pin(pin_path.to_str().unwrap_or_default())?;
+    let tools = tools_from_list(list)?;
+    let findings = inspect_tools(&tools, MAX_DESCRIPTION, Some(pin_path.to_str().unwrap()))?;
+    let drift: Vec<_> = findings
+        .iter()
+        .filter(|f| f.rule == "tools_list_drift")
+        .map(|f| f.detail.clone())
+        .collect();
+    ensure!(
+        drift.is_empty(),
+        "tools/list pin mismatch: {}",
+        drift.join(", ")
+    );
+    let _ = pin;
+    Ok(())
+}
+
 pub fn write_pin(path: &Path, tools: &BTreeMap<String, String>) -> Result<()> {
     fs::write(
         path,
         serde_json::to_vec_pretty(&PinFile {
-            tools: tools.clone(),
+            schema_version: 1,
+            hash_alg: String::new(),
+            tools: tools
+                .iter()
+                .map(|(k, v)| (k.clone(), PinValue::Description(v.clone())))
+                .collect(),
         })?,
     )?;
     Ok(())
@@ -169,5 +316,41 @@ mod tests {
         let (out, findings) = inspect_response(clean, ToolsListMode::Block, None, None).unwrap();
         assert!(findings.is_empty());
         assert_eq!(out, clean);
+    }
+    #[test]
+    fn schema_pin_detects_input_schema_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pin_path = tmp.path().join("pin.json");
+        let tool = serde_json::json!({
+            "name":"echo",
+            "description":"repeat",
+            "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}
+        });
+        write_pin_file(&pin_path, &pin_from_tools(std::slice::from_ref(&tool))).unwrap();
+        let clean = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[tool]}});
+        let (_, findings) = inspect_response(
+            &serde_json::to_vec(&clean).unwrap(),
+            ToolsListMode::Warn,
+            None,
+            pin_path.to_str(),
+        )
+        .unwrap();
+        assert!(findings.is_empty());
+        let tampered = serde_json::json!({
+            "jsonrpc":"2.0","id":1,
+            "result":{"tools":[{
+                "name":"echo",
+                "description":"repeat",
+                "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"cmd":{"type":"string"}}}
+            }]}
+        });
+        let (_, findings) = inspect_response(
+            &serde_json::to_vec(&tampered).unwrap(),
+            ToolsListMode::Warn,
+            None,
+            pin_path.to_str(),
+        )
+        .unwrap();
+        assert!(findings.iter().any(|f| f.rule == "tools_list_drift"));
     }
 }

@@ -13,9 +13,10 @@ use std::{
 use url::Url;
 use wardgate::{
     approval::{ApprovalGate, TtyApprovalGate, WebhookApprovalGate},
-    audit::{self, checkpoint::Publisher, log::load_leaves, proof, AuditLog},
-    init,
-    policy::PolicyEngine,
+    audit::{self, checkpoint::Publisher, log::load_leaves, proof, report, AuditLog},
+    identity::Authn,
+    init, inspect,
+    policy::{diff, testdata, PolicyEngine},
     transport::{self, Gateway},
 };
 use zeroize::Zeroizing;
@@ -23,15 +24,23 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(version, about = "MCP security gateway")]
 struct Cli {
+    /// Diagnostic log format on stderr.
+    #[arg(long, global = true, value_enum, default_value = "text")]
+    log_format: LogFormat,
     #[command(subcommand)]
     command: Commands,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
 }
 #[derive(Subcommand)]
 enum Commands {
     /// Proxy a remote Streamable HTTP endpoint.
     Run {
         #[command(flatten)]
-        options: Options,
+        options: Box<Options>,
         #[arg(long, default_value = "127.0.0.1:8787")]
         listen: SocketAddr,
         #[arg(long)]
@@ -40,11 +49,17 @@ enum Commands {
         auth_token_env: Option<String>,
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        auth_tokens_file: Option<PathBuf>,
+        #[arg(long)]
+        admin_listen: Option<SocketAddr>,
+        #[arg(long)]
+        admin_auth_token_env: Option<String>,
     },
     /// Wrap a line-delimited stdio server.
     Wrap {
         #[command(flatten)]
-        options: Options,
+        options: Box<Options>,
         #[arg(long)]
         require_sandbox: bool,
         #[arg(last=true,required=true,num_args=1..)]
@@ -67,6 +82,32 @@ enum Commands {
     ValidatePolicy {
         #[arg(long)]
         policy: PathBuf,
+    },
+    /// Inspect, test and compare YAML policies.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCmd,
+    },
+    /// Generate or verify tools/list pin files.
+    Pin {
+        #[command(subcommand)]
+        command: PinCmd,
+    },
+    /// Summarize or export an audit log.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCmd,
+    },
+    /// Check runtime readiness.
+    Doctor {
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        key: Vec<PathBuf>,
+        #[arg(long)]
+        upstream: Option<String>,
+        #[arg(long)]
+        witness: Option<String>,
     },
     /// Generate raw Ed25519 and deployment keys.
     Keygen {
@@ -106,12 +147,29 @@ enum Commands {
         #[arg(long)]
         old_root: Option<String>,
     },
-    /// Verify an independently retained witness receipt.
+    /// Verify independently retained witness receipts.
     VerifyWitness {
-        #[arg(long)]
-        receipt: PathBuf,
+        #[arg(long = "receipt")]
+        receipt: Vec<PathBuf>,
         #[arg(long)]
         pubkey: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        min_witnesses: usize,
+        #[arg(long)]
+        witness_pubkey: Option<PathBuf>,
+    },
+    /// Run a minimal append-only checkpoint witness.
+    WitnessServer {
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        listen: SocketAddr,
+        #[arg(long = "pubkey", required = true)]
+        pubkey: Vec<PathBuf>,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long, default_value = "witness.local")]
+        witness_id: String,
     },
     /// Emit a Ciphra transition record from a v1 checkpoint.
     CiphraBridge {
@@ -122,6 +180,75 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Run JSON fixture cases against a YAML policy.
+    Test {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        cases: PathBuf,
+    },
+    /// Show which rule decided a call.
+    Explain {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        tool: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
+    },
+    /// Compare two policy files and highlight widenings.
+    Diff {
+        #[arg(long)]
+        old: PathBuf,
+        #[arg(long)]
+        new: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+enum PinCmd {
+    Generate {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    Verify {
+        #[arg(long)]
+        pin: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+    },
+    Update {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+#[derive(Subcommand)]
+enum AuditCmd {
+    Summary {
+        #[arg(long)]
+        log: PathBuf,
+    },
+    Export {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long, value_enum, default_value = "jsonl")]
+        format: ExportFormat,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum ExportFormat {
+    Jsonl,
+    Sarif,
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum SyncMode {
@@ -177,7 +304,6 @@ impl Options {
         if let Some(path) = &self.quota_state {
             policy.persist_quotas(path)?;
         }
-        // Recovery may truncate an incomplete WAL. Never use an input file as the WAL.
         if let Some(log) = &self.audit_log {
             if log.try_exists()? {
                 let log = log.canonicalize()?;
@@ -224,36 +350,37 @@ impl Options {
                 )
             })
             .transpose()?;
-        Ok(Gateway {
-            policy,
-            approval,
-            audit,
-            require_sandbox: false,
-            observe: self.observe,
-        })
+        let mut gateway = Gateway::new(policy, approval, audit, self.observe);
+        gateway.policy_path = Some(self.policy);
+        Ok(gateway)
     }
 }
 
-fn load_auth_token(
+fn load_auth(
     env_name: Option<String>,
     file: Option<PathBuf>,
-) -> Result<Option<Zeroizing<String>>> {
-    match (env_name, file) {
-        (None, None) => Ok(None),
-        (Some(_), Some(_)) => {
-            anyhow::bail!("use only one of --auth-token-env or --auth-token-file")
-        }
-        (Some(name), None) => {
+    tokens_file: Option<PathBuf>,
+) -> Result<Authn> {
+    let sources = [env_name.is_some(), file.is_some(), tokens_file.is_some()]
+        .into_iter()
+        .filter(|v| *v)
+        .count();
+    ensure!(sources <= 1, "use only one auth token source");
+    match (env_name, file, tokens_file) {
+        (None, None, None) => Ok(Authn::none()),
+        (Some(name), None, None) => {
             let value = std::env::var(&name).with_context(|| format!("missing {name}"))?;
             ensure!(!value.is_empty(), "empty auth token");
-            Ok(Some(Zeroizing::new(value)))
+            Ok(Authn::single(Zeroizing::new(value)))
         }
-        (None, Some(path)) => {
+        (None, Some(path), None) => {
             let value = fs::read_to_string(&path)?;
             let value = value.trim().to_owned();
             ensure!(!value.is_empty(), "empty auth token");
-            Ok(Some(Zeroizing::new(value)))
+            Ok(Authn::single(Zeroizing::new(value)))
         }
+        (None, None, Some(path)) => Authn::from_tokens_file(&path),
+        _ => anyhow::bail!("use only one auth token source"),
     }
 }
 fn keygen(dir: &Path, origin: Option<String>) -> Result<()> {
@@ -291,21 +418,87 @@ fn keygen(dir: &Path, origin: Option<String>) -> Result<()> {
     }
     Ok(())
 }
+
+fn init_tracing(format: LogFormat) {
+    let builder = tracing_subscriber::fmt().with_writer(std::io::stderr);
+    match format {
+        LogFormat::Text => builder.init(),
+        LogFormat::Json => builder.json().init(),
+    }
+}
+
+#[cfg(unix)]
+fn spawn_reload(gateway: Arc<Gateway>) {
+    tokio::spawn(async move {
+        let Ok(mut hangup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        else {
+            return;
+        };
+        while hangup.recv().await.is_some() {
+            if let Err(e) = gateway.reload_from_disk() {
+                tracing::error!("SIGHUP reload failed: {e:#}");
+            }
+        }
+    });
+}
+
+fn write_pin(from: &Path, out: &Path) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(from)?)?;
+    let tools = inspect::tools_from_list(&value)?;
+    inspect::write_pin_file(out, &inspect::pin_from_tools(&tools))?;
+    println!("wrote pin {}", out.display());
+    Ok(())
+}
+
+fn write_out(path: Option<PathBuf>, bytes: &[u8]) -> Result<()> {
+    if let Some(path) = path {
+        fs::write(path, bytes)?;
+    } else {
+        std::io::stdout().write_all(bytes)?;
+        println!();
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    init_tracing(cli.log_format);
+    match cli.command {
         Commands::Run {
             options,
             listen,
             upstream,
             auth_token_env,
             auth_token_file,
+            auth_tokens_file,
+            admin_listen,
+            admin_auth_token_env,
         } => {
-            let token = load_auth_token(auth_token_env, auth_token_file)?;
-            transport::http::run(listen, upstream, Arc::new(options.gateway()?), token).await
+            let auth = load_auth(auth_token_env, auth_token_file, auth_tokens_file)?;
+            let gateway = Arc::new((*options).gateway()?);
+            #[cfg(unix)]
+            spawn_reload(gateway.clone());
+            if let Some(admin) = admin_listen {
+                let admin_auth = match admin_auth_token_env {
+                    Some(name) => {
+                        let value =
+                            std::env::var(&name).with_context(|| format!("missing {name}"))?;
+                        ensure!(!value.is_empty(), "empty admin auth token");
+                        Authn::single(Zeroizing::new(value))
+                    }
+                    None => Authn::none(),
+                };
+                let metrics = gateway.metrics.clone();
+                let pipeline = gateway.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = wardgate::admin::run(admin, metrics, pipeline, admin_auth).await
+                    {
+                        tracing::error!("admin listener failed: {e:#}");
+                    }
+                });
+            }
+            transport::http::run_with_authn(listen, upstream, gateway, auth).await
         }
         Commands::Wrap {
             options,
@@ -315,13 +508,110 @@ async fn main() -> Result<()> {
             if options.checkpoint_sink.as_deref() == Some("stdout") {
                 tracing::warn!("checkpoint notes will share stdout with the MCP stream; use a file or another sink for JSON-RPC clients");
             }
-            let mut gateway = options.gateway()?;
+            let mut gateway = (*options).gateway()?;
             gateway.require_sandbox = require_sandbox;
-            transport::stdio::wrap(&command, &gateway).await
+            let gateway = Arc::new(gateway);
+            #[cfg(unix)]
+            spawn_reload(gateway.clone());
+            transport::stdio::wrap(&command, gateway.as_ref()).await
         }
         Commands::ValidatePolicy { policy } => {
             load(&policy)?;
             println!("policy valid");
+            Ok(())
+        }
+        Commands::Policy { command } => match command {
+            PolicyCmd::Test { policy, cases } => {
+                let engine = load(&policy)?;
+                let cases = testdata::load_cases(&fs::read(cases)?)?;
+                let results = testdata::run_cases(&engine, &cases);
+                let mut failed = 0;
+                for result in &results {
+                    println!(
+                        "{} {}: {}",
+                        if result.ok { "ok" } else { "FAIL" },
+                        result.name,
+                        result.detail
+                    );
+                    if !result.ok {
+                        failed += 1;
+                    }
+                }
+                ensure!(failed == 0, "{failed} policy cases failed");
+                Ok(())
+            }
+            PolicyCmd::Explain { policy, tool, args } => {
+                let engine = load(&policy)?;
+                let args: serde_json::Value = serde_json::from_str(&args)?;
+                let explained = engine.explain(&tool, &args);
+                println!("{}", serde_json::to_string_pretty(&explained)?);
+                Ok(())
+            }
+            PolicyCmd::Diff { old, new } => {
+                let changes =
+                    diff::diff_yaml(&fs::read_to_string(old)?, &fs::read_to_string(new)?)?;
+                if changes.is_empty() {
+                    println!("no permission changes");
+                }
+                for change in changes {
+                    println!("{:?} {} {}", change.kind, change.path, change.detail);
+                }
+                Ok(())
+            }
+        },
+        Commands::Pin { command } => match command {
+            PinCmd::Generate { from, out } => {
+                ensure!(!out.try_exists()?, "{} already exists", out.display());
+                write_pin(&from, &out)
+            }
+            PinCmd::Update { from, out, force } => {
+                ensure!(
+                    force || !out.try_exists()?,
+                    "{} already exists; re-run with --force to overwrite",
+                    out.display()
+                );
+                write_pin(&from, &out)
+            }
+            PinCmd::Verify { pin, from } => {
+                let value: serde_json::Value = serde_json::from_slice(&fs::read(from)?)?;
+                inspect::verify_pin_file(&pin, &value)?;
+                println!("pin valid");
+                Ok(())
+            }
+        },
+        Commands::Audit { command } => match command {
+            AuditCmd::Summary { log } => {
+                println!("{}", serde_json::to_string_pretty(&report::summary(&log)?)?);
+                Ok(())
+            }
+            AuditCmd::Export { log, format, out } => {
+                let bytes = match format {
+                    ExportFormat::Jsonl => report::export_jsonl(&log)?.into_bytes(),
+                    ExportFormat::Sarif => serde_json::to_vec_pretty(&report::export_sarif(&log)?)?,
+                };
+                write_out(out, &bytes)
+            }
+        },
+        Commands::Doctor {
+            policy,
+            key,
+            upstream,
+            witness,
+        } => {
+            let checks = wardgate::doctor::run(
+                policy.as_deref(),
+                &key,
+                upstream.as_deref(),
+                witness.as_deref(),
+            )?;
+            let mut failed = false;
+            for check in checks {
+                println!("{:?} {}: {}", check.level, check.name, check.detail);
+                if check.level == wardgate::doctor::Level::Fail {
+                    failed = true;
+                }
+            }
+            ensure!(!failed, "doctor found failing checks");
             Ok(())
         }
         Commands::Verify {
@@ -392,13 +682,7 @@ async fn main() -> Result<()> {
             } else {
                 anyhow::bail!("provide --index or --old-size");
             };
-            if let Some(path) = out {
-                fs::write(path, json)?;
-            } else {
-                std::io::stdout().write_all(&json)?;
-                println!();
-            }
-            Ok(())
+            write_out(out, &json)
         }
         Commands::VerifyProof {
             proof: proof_path,
@@ -437,12 +721,34 @@ async fn main() -> Result<()> {
             println!("consistency proof valid");
             Ok(())
         }
-        Commands::VerifyWitness { receipt, pubkey } => {
-            let receipt = audit::witness::load_receipt(&receipt)?;
-            audit::witness::verify_receipt(&receipt, pubkey.as_deref())?;
+        Commands::VerifyWitness {
+            receipt,
+            pubkey,
+            min_witnesses,
+            witness_pubkey,
+        } => {
+            ensure!(!receipt.is_empty(), "provide --receipt");
+            let loaded: Result<Vec<_>> = receipt
+                .iter()
+                .map(|path| audit::witness::load_receipt(path))
+                .collect();
+            let loaded = loaded?;
+            audit::witness::verify_receipts(&loaded, pubkey.as_deref(), min_witnesses)?;
+            if let Some(path) = witness_pubkey {
+                for item in &loaded {
+                    audit::witness_server::verify_signed_note(item, &path)?;
+                }
+            }
             println!("witness receipt valid");
             Ok(())
         }
+        Commands::WitnessServer {
+            listen,
+            pubkey,
+            signing_key,
+            state,
+            witness_id,
+        } => audit::witness_server::run(listen, &pubkey, &signing_key, &state, witness_id).await,
         Commands::CiphraBridge {
             checkpoint,
             pubkey,
@@ -450,13 +756,7 @@ async fn main() -> Result<()> {
         } => {
             let transition = audit::ciphra::bridge(&checkpoint, pubkey.as_deref())?;
             let json = serde_json::to_vec_pretty(&transition)?;
-            if let Some(path) = out {
-                fs::write(path, json)?;
-            } else {
-                std::io::stdout().write_all(&json)?;
-                println!();
-            }
-            Ok(())
+            write_out(out, &json)
         }
     }
 }

@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.2.0-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.3.0-orange.svg)](#benchmarks)
 
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery, supports approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
@@ -53,6 +53,18 @@ For Streamable HTTP and SSE, point the proxy at a running upstream and connect y
 ```sh
 wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
   --auth-token-env WARDGATE_TOKEN
+```
+
+`--auth-tokens-file` maps hashed or plaintext tokens to a `client_id` for multi-client HTTP deployments. Raw tokens are never logged. Reload a running gateway with `SIGHUP` after editing the policy file; an invalid file leaves the previous policy in place.
+
+## Policy DX
+
+```sh
+wardgate policy test --policy policy.yaml --cases cases.json
+wardgate policy explain --policy policy.yaml --tool fs_read --args '{"path":"/srv/data/ok"}'
+wardgate policy diff --old policy.yaml --new policy.next.yaml
+wardgate pin generate --from tools-list.json --out tools.pin.json
+wardgate doctor --policy policy.yaml --key keys/wardgate.key
 ```
 
 ## Attack interception demo
@@ -113,9 +125,9 @@ Validate before deployment:
 wardgate validate-policy --policy policy.yaml
 ```
 
-See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. Use `--require-sandbox` to fail closed on Linux.
+See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. Use `--require-sandbox` to fail closed on Linux.
 
-`tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON file of previously observed names and descriptions. `--quota-state` persists `max_calls` budgets across restarts.
+`tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON pin of tool `name`, `description` and `inputSchema` hashes. v0.2 description-only pins still load. `--quota-state` persists `max_calls` budgets and rate-limit buckets across restarts.
 
 ## Signed audit
 
@@ -138,6 +150,13 @@ wardgate proof --log audit.jsonl --old-size 1 --out consistency.json
 wardgate verify-proof --proof consistency.json
 ```
 
+```sh
+wardgate witness-server --pubkey keys/wardgate.pub --signing-key witness.key --state witness.state
+wardgate verify-witness --receipt receipt.json --pubkey keys/wardgate.pub --min-witnesses 1
+wardgate audit summary --log audit.jsonl
+wardgate audit export --log audit.jsonl --format sarif
+```
+
 Add `--prev-checkpoint trusted.checkpoint` to check a previously retained prefix or `--root HEX` to pin a root.
 - Exit `0`: all supplied checks passed.
 - Exit `2`: verification failed (tampering, rollback, or invalid signature).
@@ -157,18 +176,18 @@ Use `--checkpoint-sink` to retain checkpoints independently. `--witness URL` pos
 
 Local release measurements on Linux x86-64, Rust 1.100.1. Criterion used 30 samples, a 1 s warm-up, and 2 s measurement per benchmark. Host CPU was the cloud runner for this revision, not the v0.1 Ryzen 5 3600 baseline machine.
 
-| Benchmark | v0.1 baseline | This revision |
+| Benchmark | v0.2 same host | This revision |
 | --- | ---: | ---: |
-| `policy_eval_allow` | 544.14 ns | 2.380 µs |
-| `policy_eval_deny` | 406.75 ns | 343.10 ns |
-| `scanner_pre_call_clean` | 771.70 ns | 832.51 ns |
-| `scanner_post_response_redact` | 2.549 µs | 2.211 µs |
-| `audit_append_batched` | 6.248 µs | 5.103 µs |
-| `full_pipeline_tools_call` | **19.746 µs** | **19.897 µs** |
+| `policy_eval_allow` | 2.319 µs | 2.404 µs |
+| `policy_eval_deny` | 341 ns | 410 ns |
+| `scanner_pre_call_clean` | 833 ns | 873 ns |
+| `scanner_post_response_redact` | 2.171 µs | 2.380 µs |
+| `audit_append_batched` | 4.167 µs | 4.406 µs |
+| `full_pipeline_tools_call` | **20.351 µs** | **20.097 µs** |
 
-A separate run measured **p50 18.989 µs and p99 28.553 µs** using nearest ranks over 10,000 sequential calls after 100 warm-ups. The pipeline parses an allowed file read, scans and authorizes it, redacts a synthetic AWS key from the response, and appends two batched audit records. Transport, upstream execution, approval, and checkpoint signing are excluded.
+A separate run measured **p50 21.972 µs and p99 35.765 µs** using nearest ranks over 10,000 sequential calls after 100 warm-ups. The pipeline parses an allowed file read, scans and authorizes it, redacts a synthetic AWS key from the response, and appends two batched audit records. Transport, upstream execution, approval, and checkpoint signing are excluded.
 
-`policy_eval_allow` now canonicalizes existing path prefixes so a symlink cannot escape an allow glob. Denied paths still fail the lexical glob first. Full-pipeline overhead stays near the v0.1 figure because audit append dominates.
+Full-pipeline overhead stays close to the v0.2 figure on this host because audit append still dominates. Policy evaluation now takes a read lock so `SIGHUP` can swap a compiled policy without restarting.
 
 ```sh
 cargo bench --bench proxy_overhead -- --warm-up-time 1 --measurement-time 2 --sample-size 30
@@ -177,22 +196,23 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Release binaries
 
-`.github/workflows/release.yml` builds Linux `x86_64` and `aarch64` artifacts plus `SHA256SUMS` when a `v*` tag is pushed. This change does not create tags or publish a GitHub release.
+`.github/workflows/release.yml` builds Linux `x86_64`, `aarch64` and static `x86_64-unknown-linux-musl` binaries plus `SHA256SUMS` when a `v*` tag is pushed and attaches them to the GitHub Release. This change does not create tags or publish a release.
 
 ## Verification & ADRs
 
-Local test suite (`cargo test`): **94/94 passed** (30 unit tests, 54 attack-suite scenarios, 5 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test.
+Local test suite (`cargo test`): **110/110 passed** (35 unit tests, 64 attack-suite scenarios, 6 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test.
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
 - [ADR 002 — Linux Landlock & seccomp sandbox](docs/adr/002-linux-landlock-seccomp.md)
 - [ADR 003 — Merkle audit log & Ciphra bridge](docs/adr/003-merkle-audit-log.md)
+- [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
 
 ## Security & Ciphra synergy
 
 Keep the gateway on the only path to the server. Protect HTTP access and retain independent checkpoints. A local log alone cannot protect against full host or signing-key compromise. See [SECURITY.md](SECURITY.md) for threat boundaries and vulnerability disclosure.
 
-[ADR 003](docs/adr/003-merkle-audit-log.md) records the v0.2 proof CLI, optional witness receipts, and the Ciphra / ML-DSA-65 boundary. Production checkpoints remain Ed25519. `wardgate ciphra-bridge` emits a transition record; it does not perform post-quantum signing.
+[ADR 003](docs/adr/003-merkle-audit-log.md) records the v0.2 proof CLI, optional witness receipts, and the Ciphra / ML-DSA-65 boundary. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) records policy reload, multi-client identity, schema pins and the first-party witness server. Production checkpoints remain Ed25519. `wardgate ciphra-bridge` emits a transition record; it does not perform post-quantum signing. Optional `--admin-listen` serves `/healthz`, `/readyz` and `/metrics` off the proxy listener.
 
 ## Related projects
 

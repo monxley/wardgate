@@ -92,7 +92,7 @@ fn direct(s: &str, out: &mut Vec<Finding>) {
             let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
             if kind != "ENTROPY" || high_entropy(m.as_str()) {
                 out.push(Finding {
-                    kind,
+                    kind: kind.into(),
                     range: m.range(),
                 });
             }
@@ -107,7 +107,7 @@ pub fn find(s: &str, key: &str, out: &mut Vec<Finding>) {
     let token = s.strip_prefix("Basic ").unwrap_or(s);
     if FIELD.is_match(key) && token.bytes().all(|c| c.is_ascii_graphic()) && high_entropy(token) {
         out.push(Finding {
-            kind: "ENTROPY",
+            kind: "ENTROPY".into(),
             range: 0..s.len(),
         });
     }
@@ -129,7 +129,7 @@ pub fn find(s: &str, key: &str, out: &mut Vec<Finding>) {
         }
         if !matches.is_empty() {
             out.push(Finding {
-                kind: "BASE64",
+                kind: "BASE64".into(),
                 range: m.range(),
             });
         }

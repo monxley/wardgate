@@ -1,7 +1,13 @@
 use anyhow::{ensure, Result};
-use serde::Deserialize;
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone, Copy)]
+const MAX_SECRET_PATTERNS: usize = 32;
+const MAX_SECRET_ALLOWLIST: usize = 64;
+const MAX_PATTERN_LEN: usize = 256;
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Allow,
@@ -19,7 +25,7 @@ pub enum ToolsListMode {
     Block,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub version: u32,
@@ -29,7 +35,7 @@ pub struct Policy {
     pub sandbox: Sandbox,
     pub tools: Vec<Rule>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     pub redact_secrets_in_responses: bool,
@@ -44,6 +50,10 @@ pub struct Defaults {
     pub tools_list_max_description: Option<usize>,
     /// Optional JSON pin of previously observed tool names and descriptions.
     pub tools_list_pin: Option<String>,
+    /// Extra secret regexes compiled with size limits.
+    pub secret_patterns: Vec<SecretPattern>,
+    /// Suppress scanner hits that match these regexes, optionally scoped to tools.
+    pub secret_allowlist: Vec<SecretAllow>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -58,10 +68,25 @@ impl Default for Defaults {
             tools_list: ToolsListMode::Warn,
             tools_list_max_description: None,
             tools_list_pin: None,
+            secret_patterns: Vec::new(),
+            secret_allowlist: Vec::new(),
         }
     }
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPattern {
+    pub name: String,
+    pub pattern: String,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretAllow {
+    pub pattern: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sandbox {
     #[serde(alias = "read_only_paths")]
@@ -71,7 +96,7 @@ pub struct Sandbox {
     #[serde(alias = "allowed_tcp_ports")]
     pub tcp_ports: Vec<u16>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub name: String,
@@ -85,6 +110,18 @@ pub struct Rule {
     #[serde(default)]
     pub args_deny: Vec<String>,
 }
+
+pub fn compile_secret_regex(pattern: &str) -> Result<regex::Regex> {
+    ensure!(
+        !pattern.is_empty() && pattern.len() <= MAX_PATTERN_LEN,
+        "secret regex must be 1..={MAX_PATTERN_LEN} bytes"
+    );
+    Ok(RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()?)
+}
+
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported policy version");
@@ -103,6 +140,36 @@ impl Policy {
         );
         if let Some(pin) = &d.tools_list_pin {
             ensure!(!pin.trim().is_empty(), "empty tools_list_pin");
+        }
+        ensure!(
+            d.secret_patterns.len() <= MAX_SECRET_PATTERNS,
+            "too many secret_patterns"
+        );
+        ensure!(
+            d.secret_allowlist.len() <= MAX_SECRET_ALLOWLIST,
+            "too many secret_allowlist entries"
+        );
+        let mut names = std::collections::HashSet::new();
+        for p in &d.secret_patterns {
+            ensure!(
+                !p.name.trim().is_empty()
+                    && p.name.len() <= 64
+                    && p.name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "invalid secret pattern name"
+            );
+            ensure!(
+                names.insert(p.name.as_str()),
+                "duplicate secret pattern name"
+            );
+            compile_secret_regex(&p.pattern)?;
+        }
+        for a in &d.secret_allowlist {
+            compile_secret_regex(&a.pattern)?;
+            for tool in &a.tools {
+                ensure!(!tool.trim().is_empty(), "empty secret allowlist tool");
+            }
         }
         ensure!(!self.sandbox.tcp_ports.contains(&0), "invalid TCP port");
         for path in self
