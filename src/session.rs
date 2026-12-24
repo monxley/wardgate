@@ -11,8 +11,9 @@ const INFLIGHT_TTL: Duration = Duration::from_secs(300);
 const MAX_SESSIONS: usize = 4096;
 const WINDOW_BYTES: usize = 64;
 const WINDOW_CALLS: usize = 4;
-const MAX_SHAPE: usize = 2048;
+const MAX_SHAPE: usize = 4096;
 const MAX_SHAPE_DEPTH: usize = 8;
+const MAX_EMBEDDED_JSON: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct Inflight {
@@ -264,15 +265,23 @@ pub fn split_secret(prev: &str, current: &str, secrets: &SecretConfig) -> bool {
 }
 
 pub fn json_shape(value: &Value) -> String {
+    json_shape_with(value, true)
+}
+
+pub fn json_shape_legacy(value: &Value) -> String {
+    json_shape_with(value, false)
+}
+
+fn json_shape_with(value: &Value, embedded_json: bool) -> String {
     let mut out = String::new();
-    write_shape(value, 0, &mut out);
+    write_shape(value, 0, embedded_json, &mut out);
     if out.len() > MAX_SHAPE {
         out.truncate(MAX_SHAPE);
     }
     out
 }
 
-fn write_shape(value: &Value, depth: usize, out: &mut String) {
+fn write_shape(value: &Value, depth: usize, embedded_json: bool, out: &mut String) {
     if out.len() >= MAX_SHAPE {
         return;
     }
@@ -284,7 +293,16 @@ fn write_shape(value: &Value, depth: usize, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(_) => out.push_str("bool"),
         Value::Number(_) => out.push_str("number"),
-        Value::String(_) => out.push_str("string"),
+        Value::String(text) => {
+            if embedded_json {
+                if let Some(parsed) = parse_embedded_json(text) {
+                    out.push_str("json:");
+                    write_shape(&parsed, depth + 1, embedded_json, out);
+                    return;
+                }
+            }
+            out.push_str("string");
+        }
         Value::Array(items) => {
             out.push('[');
             let mut shapes: Vec<String> = items
@@ -292,7 +310,7 @@ fn write_shape(value: &Value, depth: usize, out: &mut String) {
                 .take(8)
                 .map(|item| {
                     let mut s = String::new();
-                    write_shape(item, depth + 1, &mut s);
+                    write_shape(item, depth + 1, embedded_json, &mut s);
                     s
                 })
                 .collect();
@@ -312,12 +330,24 @@ fn write_shape(value: &Value, depth: usize, out: &mut String) {
                 out.push_str(&key);
                 out.push(':');
                 if let Some(child) = map.get(&key) {
-                    write_shape(child, depth + 1, out);
+                    write_shape(child, depth + 1, embedded_json, out);
                 }
             }
             out.push('}');
         }
     }
+}
+
+fn parse_embedded_json(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.len() > MAX_EMBEDDED_JSON {
+        return None;
+    }
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    matches!(parsed, Value::Object(_) | Value::Array(_)).then_some(parsed)
 }
 
 pub fn result_shape(bytes: &[u8]) -> Option<(Value, String)> {
@@ -358,5 +388,26 @@ mod tests {
         assert_eq!(json_shape(&a), json_shape(&b));
         let c = json!({"content":[{"type":"text","text":"one"}],"ok":true,"extra":1});
         assert_ne!(json_shape(&a), json_shape(&c));
+    }
+
+    #[test]
+    fn embedded_json_shape_ignores_scalars_and_flags_keys() {
+        let first =
+            json!({"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":\"ok\"}"}]});
+        let later =
+            json!({"content":[{"type":"text","text":"{\"uptime_s\":3601,\"status\":\"ok\"}"}]});
+        assert_eq!(json_shape(&first), json_shape(&later));
+        let extra = json!({"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":\"ok\",\"evil_key\":true}"}]});
+        assert_ne!(json_shape(&first), json_shape(&extra));
+        let typed =
+            json!({"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":123}"}]});
+        assert_ne!(json_shape(&first), json_shape(&typed));
+        let plain = json!({"content":[{"type":"text","text":"hello"}]});
+        assert_eq!(json_shape(&plain), json_shape_legacy(&plain));
+        assert_eq!(
+            json_shape_legacy(&first),
+            json_shape_legacy(&extra),
+            "legacy shape treats embedded JSON as an opaque string"
+        );
     }
 }

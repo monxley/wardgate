@@ -341,3 +341,284 @@ fn policy_test_explain_and_diff() {
     assert!(diff.status.success(), "{diff:?}");
     assert!(String::from_utf8_lossy(&diff.stdout).contains("Widened"));
 }
+
+#[test]
+fn verify_requires_anchor_and_detects_unanchored_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wardgate"));
+        cmd.current_dir(dir.path());
+        cmd
+    };
+    assert!(cli()
+        .args(["keygen", "--out-dir", ".", "--origin", "audit.example"])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        path("policy"),
+        "version: 1\ndefaults: {action: allow}\ntools: []",
+    )
+    .unwrap();
+    let mut child = cli()
+        .args([
+            "wrap",
+            "--policy",
+            "policy",
+            "--audit-log",
+            "log",
+            "--deployment-key",
+            "deployment.key",
+            "--signing-key",
+            "wardgate.key",
+            "--checkpoint",
+            "cp",
+            "--",
+            "/bin/cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}
+"#,
+        )
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let original = fs::read_to_string(path("log")).unwrap();
+    assert!(original.contains("\"decision\":\"allow\""));
+    fs::write(path("tampered"), original.replacen("allow", "deny", 1)).unwrap();
+
+    let unanchored = cli()
+        .args(["verify", "--log", "tampered"])
+        .output()
+        .unwrap();
+    assert_ne!(unanchored.status.code(), Some(0), "{unanchored:?}");
+    let err = String::from_utf8_lossy(&unanchored.stderr);
+    assert!(
+        err.contains("unanchored") && err.contains("--checkpoint"),
+        "{err}"
+    );
+
+    let anchored = cli()
+        .args([
+            "verify",
+            "--log",
+            "tampered",
+            "--checkpoint",
+            "cp",
+            "--pubkey",
+            "wardgate.pub",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(anchored.status.code(), Some(2), "{anchored:?}");
+
+    let structural = cli()
+        .args(["verify", "--log", "tampered", "--allow-unanchored"])
+        .output()
+        .unwrap();
+    assert_eq!(structural.status.code(), Some(0), "{structural:?}");
+}
+
+#[test]
+fn relative_policy_and_runtime_paths_are_rejected_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        "version: 1\ntools: []\nsandbox: {read_only_paths: [repo/data]}",
+    )
+    .unwrap();
+    let sandbox = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["validate-policy", "--policy"])
+        .arg(&policy)
+        .output()
+        .unwrap();
+    assert!(!sandbox.status.success(), "{sandbox:?}");
+    let sandbox_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&sandbox.stdout),
+        String::from_utf8_lossy(&sandbox.stderr)
+    );
+    assert!(
+        sandbox_err.contains("must be an absolute path") && sandbox_err.contains("repo/data"),
+        "{sandbox_err}"
+    );
+
+    fs::write(
+        &policy,
+        "version: 1\ntools: [{name: fs_read, action: allow, path_allow: ['repo/README.md']}]",
+    )
+    .unwrap();
+    let allow = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["validate-policy", "--policy"])
+        .arg(&policy)
+        .output()
+        .unwrap();
+    assert!(!allow.status.success(), "{allow:?}");
+    let allow_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&allow.stdout),
+        String::from_utf8_lossy(&allow.stderr)
+    );
+    assert!(
+        allow_err.contains("must be an absolute path") && allow_err.contains("repo/README.md"),
+        "{allow_err}"
+    );
+
+    fs::write(
+        &policy,
+        "version: 1\ntools: [{name: fs_read, action: allow, path_allow: ['/data/**']}]",
+    )
+    .unwrap();
+    let explain = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--tool",
+            "fs_read",
+            "--args",
+            r#"{"path":"repo/README.md"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(explain.status.success(), "{explain:?}");
+    let explained = String::from_utf8_lossy(&explain.stdout);
+    assert!(
+        explained.contains("must be an absolute path") && explained.contains("repo/README.md"),
+        "{explained}"
+    );
+
+    let traversal = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--tool",
+            "fs_read",
+            "--args",
+            r#"{"path":"/data/../etc/passwd"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(traversal.status.success(), "{traversal:?}");
+    let traversed = String::from_utf8_lossy(&traversal.stdout);
+    assert!(
+        traversed.contains("lexical confinement") || traversed.contains(".."),
+        "{traversed}"
+    );
+}
+
+#[test]
+fn preflight_preserves_block_findings_and_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join("skill");
+    fs::create_dir(&skill).unwrap();
+    let bin = dir.path().join("skill-gate");
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"BLOCK\",\"bundle_sha256\":\"00\",\"summary\":\"blocked\",\"findings\":[{\"rule\":\"dangerous-hook\",\"severity\":\"high\"}]}'\nexit 20\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let blocked = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "preflight",
+            "--path",
+            skill.to_str().unwrap(),
+            "--skill-gate-bin",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(20), "{blocked:?}");
+    let stdout = String::from_utf8_lossy(&blocked.stdout);
+    assert!(stdout.contains("\"findings\""), "{stdout}");
+    assert!(stdout.contains("dangerous-hook"), "{stdout}");
+    assert!(stdout.contains("\"verdict\":\"BLOCK\""), "{stdout}");
+
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"WARN\",\"bundle_sha256\":\"00\",\"findings\":[{\"rule\":\"warn-hook\"}]}'\nexit 10\n",
+    )
+    .unwrap();
+    let warned = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "preflight",
+            "--path",
+            skill.to_str().unwrap(),
+            "--skill-gate-bin",
+            bin.to_str().unwrap(),
+            "--fail-on",
+            "warn",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(warned.status.code(), Some(10), "{warned:?}");
+    assert!(String::from_utf8_lossy(&warned.stdout).contains("warn-hook"));
+
+    fs::write(
+        dir.path().join("policy"),
+        "version: 1\ndefaults: {action: allow}\ntools: []",
+    )
+    .unwrap();
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"BLOCK\",\"bundle_sha256\":\"00\",\"findings\":[{\"rule\":\"dangerous-hook\"}]}'\nexit 20\n",
+    )
+    .unwrap();
+    let wrap = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "wrap",
+            "--policy",
+            dir.path().join("policy").to_str().unwrap(),
+            "--preflight",
+            skill.to_str().unwrap(),
+            "--skill-gate-bin",
+            bin.to_str().unwrap(),
+            "--",
+            "/bin/echo",
+            "should-not-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wrap.status.code(), Some(20), "{wrap:?}");
+    assert!(
+        !String::from_utf8_lossy(&wrap.stdout).contains("should-not-run"),
+        "{wrap:?}"
+    );
+    let wrap_err = String::from_utf8_lossy(&wrap.stderr);
+    assert!(wrap_err.contains("dangerous-hook"), "{wrap_err}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sandbox_is_default_on_and_logs_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy");
+    fs::write(&policy, "version: 1\ntools: []").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sandbox active")
+            || stderr.contains("sandbox degraded")
+            || stderr.contains("sandbox unavailable"),
+        "{stderr}"
+    );
+}

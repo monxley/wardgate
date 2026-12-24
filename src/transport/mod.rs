@@ -524,10 +524,9 @@ impl GatewayPipeline for Gateway {
                 if value.get("result").is_some() && value.pointer("/result/tools").is_none() {
                     let shape = session::json_shape(value.get("result").unwrap_or(&Value::Null));
                     let drifted = if let Some(baseline) = self.policy.baseline() {
-                        baseline
-                            .tools
-                            .get(tool_name)
-                            .is_some_and(|entry| baseline::drift(entry, &value))
+                        baseline.tools.get(tool_name).is_some_and(|entry| {
+                            baseline::drift_for(baseline.schema_version, entry, &value)
+                        })
                     } else if !tool_name.is_empty() {
                         self.sessions.observe_shape(tool_name, &shape).is_some()
                     } else {

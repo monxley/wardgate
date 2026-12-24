@@ -256,7 +256,7 @@ impl Policy {
                 path.starts_with('/')
                     && !path.contains('\0')
                     && !path.split('/').any(|p| p == ".."),
-                "invalid sandbox path"
+                "invalid sandbox path {path:?}: must be an absolute path without '..' (relative paths are rejected because the gateway working directory may differ from the child)"
             );
         }
         let mut names = std::collections::HashSet::new();
@@ -273,6 +273,16 @@ impl Policy {
                 .chain(&r.args_deny)
             {
                 ensure!(!p.trim().is_empty(), "empty matcher");
+            }
+            for p in r.path_allow.iter().chain(&r.path_deny) {
+                ensure!(
+                    p.starts_with('/') || p.starts_with('*'),
+                    "path matcher {p:?} must be an absolute path or a glob starting with '*'; relative paths are rejected because the gateway working directory may differ from the child"
+                );
+                ensure!(
+                    !p.split('/').any(|part| part == ".."),
+                    "path matcher {p:?} must not contain '..'"
+                );
             }
         }
         Ok(())

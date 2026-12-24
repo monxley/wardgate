@@ -63,12 +63,14 @@ enum Commands {
     Wrap {
         #[command(flatten)]
         options: Box<Options>,
+        /// Fail closed if Landlock or seccomp cannot be applied. Sandboxing is
+        /// still attempted by default on Linux whenever the kernel supports it.
         #[arg(long)]
         require_sandbox: bool,
         #[arg(last=true,required=true,num_args=1..)]
         command: Vec<OsString>,
     },
-    /// Verify the audit log and optional signed checkpoints.
+    /// Verify the audit log against a signed checkpoint or pinned root.
     Verify {
         #[arg(long)]
         log: PathBuf,
@@ -80,6 +82,9 @@ enum Commands {
         pubkey: Option<PathBuf>,
         #[arg(long)]
         root: Option<String>,
+        /// Structural WAL checks only. Cannot detect rewritten entries.
+        #[arg(long)]
+        allow_unanchored: bool,
     },
     /// Validate YAML and compile all matchers.
     ValidatePolicy {
@@ -357,11 +362,12 @@ impl Options {
     fn gateway(self) -> Result<Gateway> {
         if let Some(path) = &self.preflight {
             let bin = preflight::resolve_bin(self.skill_gate_bin.as_deref())?;
-            preflight::scan(
+            enforce_preflight(
                 &bin,
                 path,
                 self.fail_on.into(),
                 Duration::from_secs(self.preflight_timeout_secs),
+                false,
             )?;
         }
         let publish = self.checkpoint.is_some() || self.checkpoint_sink.is_some();
@@ -535,6 +541,52 @@ fn write_pin(from: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn enforce_preflight(
+    bin: &Path,
+    path: &Path,
+    fail_on: FailOn,
+    timeout: Duration,
+    json_stdout: bool,
+) -> Result<()> {
+    match preflight::scan(bin, path, fail_on, timeout) {
+        Ok(report) => {
+            emit_preflight_json(&report.stdout, json_stdout);
+            if report.rejected_by(fail_on) {
+                eprintln!(
+                    "skill-gate preflight {:?} (exit {}); refuse wrap until the skill is reviewed",
+                    report.verdict, report.exit_code
+                );
+                std::process::exit(report.exit_code);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(stdout) = error.stdout.as_deref() {
+                emit_preflight_json(stdout, json_stdout);
+            }
+            eprintln!("{}", error.message);
+            std::process::exit(error.exit_code);
+        }
+    }
+}
+
+fn emit_preflight_json(stdout: &str, json_stdout: bool) {
+    if stdout.is_empty() {
+        return;
+    }
+    if json_stdout {
+        print!("{stdout}");
+        if !stdout.ends_with('\n') {
+            println!();
+        }
+    } else {
+        eprint!("{stdout}");
+        if !stdout.ends_with('\n') {
+            eprintln!();
+        }
+    }
+}
+
 fn write_out(path: Option<PathBuf>, bytes: &[u8]) -> Result<()> {
     if let Some(path) = path {
         fs::write(path, bytes)?;
@@ -651,17 +703,13 @@ async fn main() -> Result<()> {
             timeout_secs,
         } => {
             let bin = preflight::resolve_bin(skill_gate_bin.as_deref())?;
-            let report = preflight::scan(
+            enforce_preflight(
                 &bin,
                 &path,
                 fail_on.into(),
                 Duration::from_secs(timeout_secs),
-            )?;
-            print!("{}", report.stdout);
-            if !report.stdout.ends_with('\n') {
-                println!();
-            }
-            Ok(())
+                true,
+            )
         }
         Commands::Baseline { command } => match command {
             BaselineCmd::Generate {
@@ -700,7 +748,7 @@ async fn main() -> Result<()> {
                     .get(&tool)
                     .ok_or_else(|| anyhow::anyhow!("tool {tool} is not in the baseline"))?;
                 ensure!(
-                    !baseline::drift(entry, &value),
+                    !baseline::drift_for(loaded.schema_version, entry, &value),
                     "output shape drift for {tool}"
                 );
                 println!("baseline valid");
@@ -768,12 +816,14 @@ async fn main() -> Result<()> {
             prev_checkpoint,
             pubkey,
             root,
+            allow_unanchored,
         } => match audit::verify(
             &log,
             checkpoint.as_deref(),
             prev_checkpoint.as_deref(),
             pubkey.as_deref(),
             root.as_deref(),
+            allow_unanchored,
         ) {
             Ok(false) => Ok(()),
             Ok(true) => std::process::exit(3),
