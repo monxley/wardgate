@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 const MAX_SECRET_PATTERNS: usize = 32;
 const MAX_SECRET_ALLOWLIST: usize = 64;
+const MAX_SESSION_RULES: usize = 32;
 const MAX_PATTERN_LEN: usize = 256;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -21,6 +22,15 @@ pub enum Action {
 pub enum ToolsListMode {
     Off,
     #[default]
+    Warn,
+    Block,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseMode {
+    #[default]
+    Off,
     Warn,
     Block,
 }
@@ -54,6 +64,16 @@ pub struct Defaults {
     pub secret_patterns: Vec<SecretPattern>,
     /// Suppress scanner hits that match these regexes, optionally scoped to tools.
     pub secret_allowlist: Vec<SecretAllow>,
+    /// Inspect `tools/call` results for smuggling and override phrases.
+    pub tools_call: ResponseMode,
+    /// Detect `tools/call` result shape drift against a baseline or first observation.
+    pub output_drift: ResponseMode,
+    /// Optional JSON baseline of previously observed tool result shapes.
+    pub output_baseline: Option<String>,
+    /// Scan secrets split across consecutive calls in the same session.
+    pub cross_call_scan: bool,
+    /// Declarative session taint / sequence rules.
+    pub session_rules: Vec<SessionRule>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -70,8 +90,26 @@ impl Default for Defaults {
             tools_list_pin: None,
             secret_patterns: Vec::new(),
             secret_allowlist: Vec::new(),
+            tools_call: ResponseMode::Off,
+            output_drift: ResponseMode::Off,
+            output_baseline: None,
+            cross_call_scan: true,
+            session_rules: Vec::new(),
         }
     }
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRule {
+    pub name: String,
+    #[serde(default)]
+    pub after_tools: Vec<String>,
+    #[serde(default)]
+    pub after_paths: Vec<String>,
+    #[serde(default)]
+    pub after_secret: bool,
+    pub then_tools: Vec<String>,
+    pub action: Action,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +178,42 @@ impl Policy {
         );
         if let Some(pin) = &d.tools_list_pin {
             ensure!(!pin.trim().is_empty(), "empty tools_list_pin");
+        }
+        if let Some(baseline) = &d.output_baseline {
+            ensure!(!baseline.trim().is_empty(), "empty output_baseline");
+        }
+        ensure!(
+            d.session_rules.len() <= MAX_SESSION_RULES,
+            "too many session_rules"
+        );
+        let mut rule_names = std::collections::HashSet::new();
+        for rule in &d.session_rules {
+            ensure!(
+                !rule.name.trim().is_empty()
+                    && rule.name.len() <= 64
+                    && rule_names.insert(rule.name.as_str()),
+                "empty or duplicate session rule name"
+            );
+            ensure!(
+                !rule.then_tools.is_empty(),
+                "session rule requires then_tools"
+            );
+            ensure!(
+                rule.after_secret || !rule.after_tools.is_empty() || !rule.after_paths.is_empty(),
+                "session rule requires a source"
+            );
+            ensure!(
+                rule.action != Action::Allow,
+                "session rule action must deny or require_approval"
+            );
+            for pattern in rule
+                .after_tools
+                .iter()
+                .chain(&rule.after_paths)
+                .chain(&rule.then_tools)
+            {
+                ensure!(!pattern.trim().is_empty(), "empty session rule matcher");
+            }
         }
         ensure!(
             d.secret_patterns.len() <= MAX_SECRET_PATTERNS,

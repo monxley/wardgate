@@ -1,4 +1,4 @@
-use super::{process, Disposition, GatewayPipeline};
+use super::{process_in, Disposition, GatewayPipeline};
 use futures_util::StreamExt;
 use std::{ffi::OsString, process::Stdio};
 use tokio::{
@@ -70,7 +70,7 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
     let output = Mutex::new(tokio::io::stdout());
     let send = async {
         while let Some(line) = requests.recv().await {
-            match process(pipeline, &line?).await {
+            match process_in(pipeline, &line?, Some("default")).await {
                 Disposition::Forward(bytes) => write_line(&mut sink, &bytes).await?,
                 Disposition::Reply(value) => {
                     write_line(&mut *output.lock().await, value.to_string().as_bytes()).await?
@@ -84,7 +84,8 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
     let receive = async {
         let mut overlap = String::new();
         while let Some(line) = responses.next().await {
-            let (bytes, tail) = pipeline.response_overlap(line?.into_bytes(), None, &overlap)?;
+            let (bytes, tail) =
+                pipeline.response_overlap(line?.into_bytes(), Some("default"), &overlap)?;
             overlap = tail;
             write_line(&mut *output.lock().await, &bytes).await?;
         }

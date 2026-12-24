@@ -1,12 +1,16 @@
 pub mod admin;
 pub mod approval;
 pub mod audit;
+pub mod baseline;
 pub mod doctor;
 pub mod identity;
 pub mod init;
 pub mod inspect;
 pub mod metrics;
+pub mod otel;
 pub mod policy;
+pub mod preflight;
 pub mod sandbox;
 pub mod scanner;
+pub mod session;
 pub mod transport;

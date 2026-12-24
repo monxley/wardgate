@@ -14,7 +14,9 @@ pub struct Publisher {
     origin: String,
     pub path: Option<PathBuf>,
     sink: Option<String>,
-    witness: Option<(String, std::time::Duration)>,
+    witnesses: Vec<String>,
+    witness_timeout: std::time::Duration,
+    min_witnesses: usize,
 }
 pub struct Checkpoint {
     pub origin: String,
@@ -56,15 +58,37 @@ impl Publisher {
             origin,
             path,
             sink,
-            witness: None,
+            witnesses: Vec::new(),
+            witness_timeout: std::time::Duration::from_secs(10),
+            min_witnesses: 1,
         })
     }
-    pub fn with_witness(mut self, url: String, timeout: std::time::Duration) -> Result<Self> {
+    pub fn with_witness(self, url: String, timeout: std::time::Duration) -> Result<Self> {
+        self.with_witnesses(vec![url], timeout, 1)
+    }
+    pub fn with_witnesses(
+        mut self,
+        urls: Vec<String>,
+        timeout: std::time::Duration,
+        min_witnesses: usize,
+    ) -> Result<Self> {
+        ensure!(!urls.is_empty(), "witness list is empty");
+        ensure!(min_witnesses > 0, "min_witnesses must be positive");
         ensure!(
-            url::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
-            "invalid witness URL"
+            min_witnesses <= urls.len(),
+            "min_witnesses cannot exceed configured witness endpoints"
         );
-        self.witness = Some((url, timeout));
+        let mut seen = std::collections::BTreeSet::new();
+        for url in &urls {
+            ensure!(
+                url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
+                "invalid witness URL"
+            );
+            ensure!(seen.insert(url.clone()), "duplicate witness URL");
+        }
+        self.witnesses = urls;
+        self.witness_timeout = timeout;
+        self.min_witnesses = min_witnesses;
         Ok(self)
     }
     pub fn existing(&self) -> Result<Option<Checkpoint>> {
@@ -143,14 +167,33 @@ impl Publisher {
                 })??;
             }
         }
-        if let Some((url, timeout)) = &self.witness {
+        if !self.witnesses.is_empty() {
             let parsed = Checkpoint {
                 origin: self.origin.clone(),
                 size: t.size,
                 root: t.root(),
             };
             let receipt = super::witness::WitnessReceipt::from_checkpoint_note(&note, &parsed);
-            super::witness::submit(url, &receipt, *timeout)?;
+            let mut accepted = 0usize;
+            let mut last_err = None;
+            for url in &self.witnesses {
+                match super::witness::submit(url, &receipt, self.witness_timeout) {
+                    Ok(()) => accepted += 1,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if accepted < self.min_witnesses {
+                if let Some(e) = last_err {
+                    anyhow::bail!(
+                        "witness quorum failed: {accepted}/{} accepted ({e:#})",
+                        self.min_witnesses
+                    );
+                }
+                anyhow::bail!(
+                    "witness quorum failed: {accepted}/{} accepted",
+                    self.min_witnesses
+                );
+            }
         }
         Ok(())
     }

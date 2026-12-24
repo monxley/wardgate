@@ -83,6 +83,8 @@ async fn percent_encoded_secret_is_blocked() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     };
     let encoded = "AKIAABCDEFGHIJKLMNOP".replace('A', "%41");
     assert!(!scanner::scan(&encoded).is_empty());
@@ -142,6 +144,8 @@ async fn observe_mode_logs_without_blocking() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     };
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
     assert!(matches!(
@@ -187,6 +191,8 @@ async fn gateway_redacts_with_tools_list_warn_default() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     };
     let out = gate
         .response(br#"{"result":["AKIAABCDEFGHIJKLMNOP"]}"#.to_vec())

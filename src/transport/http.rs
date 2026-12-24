@@ -368,6 +368,8 @@ mod tests {
             metrics: Default::default(),
             policy_path: None,
             client_policies: Default::default(),
+            sessions: Default::default(),
+            otel: None,
         };
         let (url, server) = match serve(upstream).await {
             Ok(pair) => pair,
@@ -446,6 +448,8 @@ mod tests {
             metrics: Default::default(),
             policy_path: None,
             client_policies: Default::default(),
+            sessions: Default::default(),
+            otel: None,
         };
         let chunks = [
             "data: hello\n\ndata: {\"x\":\"AKI",

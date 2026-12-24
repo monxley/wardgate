@@ -1,6 +1,7 @@
 mod audit;
 mod hardening;
 mod v03;
+mod v04;
 
 use serde_json::{json, Value};
 use wardgate::{
@@ -194,6 +195,8 @@ async fn blocked(args: Value, kind: &str) {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     };
     assert_eq!(gate.policy.evaluate("echo", &args), Action::Allow);
     assert!(scanner::pre_call(&args).iter().any(|hit| hit.kind == kind));

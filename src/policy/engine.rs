@@ -1,9 +1,10 @@
 use super::{
     path::{collect_paths, confine_path},
     quota::{BucketSnap, LoadedQuota, Quota, QuotaStore},
+    schema::SessionRule,
     Action, Policy,
 };
-use crate::scanner::SecretConfig;
+use crate::{baseline::OutputBaseline, scanner::SecretConfig};
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::RegexSet;
@@ -22,6 +23,18 @@ struct Compiled {
     rules: Vec<CompiledRule>,
     policy: Policy,
     secrets: SecretConfig,
+    session_rules: Vec<CompiledSessionRule>,
+    baseline: Option<OutputBaseline>,
+}
+struct CompiledSessionRule {
+    name: String,
+    after_tools: GlobSet,
+    after_paths: GlobSet,
+    after_secret: bool,
+    then_tools: GlobSet,
+    action: Action,
+    has_after_tools: bool,
+    has_after_paths: bool,
 }
 struct CompiledRule {
     allow: GlobSet,
@@ -73,11 +86,36 @@ fn compile(policy: Policy) -> Result<Compiled> {
         });
     }
     let secrets = SecretConfig::from_defaults(&policy.defaults)?;
+    let mut session_rules = Vec::new();
+    for rule in &policy.defaults.session_rules {
+        session_rules.push(compile_session_rule(rule)?);
+    }
+    let baseline = policy
+        .defaults
+        .output_baseline
+        .as_deref()
+        .map(|path| crate::baseline::load(Path::new(path)))
+        .transpose()?;
     Ok(Compiled {
         names: names.build()?,
         rules,
         policy,
         secrets,
+        session_rules,
+        baseline,
+    })
+}
+
+fn compile_session_rule(rule: &SessionRule) -> Result<CompiledSessionRule> {
+    Ok(CompiledSessionRule {
+        name: rule.name.clone(),
+        after_tools: globs(&rule.after_tools)?,
+        after_paths: globs(&rule.after_paths)?,
+        after_secret: rule.after_secret,
+        then_tools: globs(&rule.then_tools)?,
+        action: rule.action,
+        has_after_tools: !rule.after_tools.is_empty(),
+        has_after_paths: !rule.after_paths.is_empty(),
     })
 }
 
@@ -102,6 +140,52 @@ impl PolicyEngine {
     }
     pub fn snapshot(&self) -> Policy {
         self.compiled().policy.clone()
+    }
+    pub fn baseline(&self) -> Option<OutputBaseline> {
+        self.compiled().baseline.clone()
+    }
+    pub fn session_sink(
+        &self,
+        session_tainted: impl Fn(&str) -> bool,
+        tool: &str,
+    ) -> Option<(Action, String)> {
+        let compiled = self.compiled();
+        for rule in &compiled.session_rules {
+            if rule.then_tools.is_match(tool) && session_tainted(&rule.name) {
+                return Some((rule.action, rule.name.clone()));
+            }
+        }
+        None
+    }
+    pub fn source_rules(&self, tool: &str, args: &Value) -> Vec<(String, bool)> {
+        let compiled = self.compiled();
+        let paths = collect_paths(args, args["path"].as_str().map(str::to_owned));
+        compiled
+            .session_rules
+            .iter()
+            .filter_map(|rule| {
+                let tool_ok = !rule.has_after_tools || rule.after_tools.is_match(tool);
+                let path_ok = !rule.has_after_paths
+                    || paths.iter().any(|p| {
+                        normalize_path(p).as_deref().is_some_and(|n| {
+                            rule.after_paths.is_match(n) || rule.after_paths.is_match(p)
+                        })
+                    });
+                if tool_ok && path_ok && (rule.has_after_tools || rule.has_after_paths) {
+                    Some((rule.name.clone(), rule.after_secret))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    pub fn secret_source_rules(&self) -> Vec<String> {
+        self.compiled()
+            .session_rules
+            .iter()
+            .filter(|r| r.after_secret)
+            .map(|r| r.name.clone())
+            .collect()
     }
     pub fn rule_id(&self, name: &str) -> String {
         let c = self.compiled();
