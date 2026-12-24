@@ -5,4 +5,4 @@ pub mod quota;
 pub mod schema;
 pub mod testdata;
 pub use engine::{Explanation, PolicyEngine};
-pub use schema::{Action, Policy, ToolsListMode};
+pub use schema::{Action, Policy, ResponseMode, SessionRule, ToolsListMode};

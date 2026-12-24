@@ -78,7 +78,7 @@ pub fn export_sarif(path: &Path) -> Result<Value> {
         .filter(|e| {
             matches!(
                 e.decision.as_str(),
-                "deny" | "observe_deny" | "redact" | "observe_redact" | "require_approval"
+                "deny" | "observe_deny" | "redact" | "observe_redact" | "require_approval" | "warn"
             )
         })
         .map(|e| {

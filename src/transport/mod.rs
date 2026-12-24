@@ -4,11 +4,17 @@ pub mod stdio;
 use crate::{
     approval::ApprovalGate,
     audit::{AuditLog, Event},
+    baseline,
     identity::AuthMatch,
     inspect,
     metrics::Metrics,
-    policy::{schema::ToolsListMode, Action, PolicyEngine},
+    otel::Exporter,
+    policy::{
+        schema::{ResponseMode, ToolsListMode},
+        Action, PolicyEngine,
+    },
     sandbox, scanner,
+    session::{self, Sessions},
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -33,6 +39,14 @@ pub trait GatewayPipeline: Send + Sync {
         self.session_closed(id);
     }
     fn bind_client(&self, _auth: &AuthMatch) {}
+    fn remember_request(
+        &self,
+        _session: Option<&str>,
+        _client_id: Option<&str>,
+        _id: &Value,
+        _tool: &str,
+    ) {
+    }
     fn configure_child(&self, _command: &mut tokio::process::Command) -> anyhow::Result<()> {
         Ok(())
     }
@@ -66,6 +80,8 @@ pub struct Gateway {
     pub metrics: Arc<Metrics>,
     pub policy_path: Option<PathBuf>,
     pub client_policies: Mutex<HashMap<String, PolicyEngine>>,
+    pub sessions: Sessions,
+    pub otel: Option<Exporter>,
 }
 impl Gateway {
     pub fn new(
@@ -83,6 +99,8 @@ impl Gateway {
             metrics: Arc::new(Metrics::default()),
             policy_path: None,
             client_policies: Mutex::default(),
+            sessions: Sessions::default(),
+            otel: None,
         }
     }
     fn observe_enabled(&self) -> bool {
@@ -100,6 +118,19 @@ impl Gateway {
     }
     fn record(&self, event: Event<'_>) -> bool {
         self.metrics.inc_decision(event.decision);
+        if let Some(otel) = &self.otel {
+            otel.emit(Event {
+                session: event.session,
+                direction: event.direction,
+                tool: event.tool,
+                args: &Value::Null,
+                decision: event.decision,
+                rule: event.rule,
+                redacted: event.redacted,
+                latency_us: event.latency_us,
+                client_id: event.client_id,
+            });
+        }
         if let Some(log) = &self.audit {
             if let Err(e) = log.record(event) {
                 tracing::error!("audit failure: {e:#}");
@@ -162,6 +193,10 @@ impl GatewayPipeline for Gateway {
         self.policy.with_defaults(|d| {
             d.redact_secrets_in_responses
                 || d.tools_list != ToolsListMode::Off
+                || d.tools_call != ResponseMode::Off
+                || d.output_drift != ResponseMode::Off
+                || d.cross_call_scan
+                || !d.session_rules.is_empty()
                 || self.observe_enabled()
         })
     }
@@ -169,13 +204,24 @@ impl GatewayPipeline for Gateway {
         self.policy.open_session(id)
     }
     fn session_closed(&self, id: &str) {
-        self.policy.close_session(id)
+        self.policy.close_session(id);
+        self.sessions.close(Some(id));
     }
     fn session_opened_for(&self, client: Option<&str>, id: &str) {
         self.policy.open_session_for(client, id)
     }
     fn session_closed_for(&self, client: Option<&str>, id: &str) {
-        self.policy.close_session_for(client, id)
+        self.policy.close_session_for(client, id);
+        self.sessions.close(Some(id));
+    }
+    fn remember_request(
+        &self,
+        session: Option<&str>,
+        client_id: Option<&str>,
+        id: &Value,
+        tool: &str,
+    ) {
+        self.sessions.remember(session, client_id, id, tool);
     }
     fn bind_client(&self, auth: &AuthMatch) {
         if !auth.client_id.is_empty() {
@@ -208,8 +254,29 @@ impl GatewayPipeline for Gateway {
                 .unwrap_or_else(|| scan(&self.policy)),
             _ => scan(&self.policy),
         };
+        let cross_call_scan = self.policy.with_defaults(|d| d.cross_call_scan);
+        let joined = if cross_call_scan {
+            session::joined_strings(&request.arguments)
+        } else {
+            String::new()
+        };
+        let cross_call = hits.is_empty()
+            && tool_hits.is_empty()
+            && cross_call_scan
+            && self.policy.with_secrets(|secrets| {
+                session::split_secret(
+                    &self.sessions.request_window(call.session.as_deref()),
+                    &joined,
+                    secrets,
+                )
+            });
+        if cross_call_scan {
+            self.sessions.push_request(call.session.as_deref(), &joined);
+        }
         let hit = tool_hits.first().or(hits.first());
-        let (action, rule) = if let Some(h) = hit {
+        let (mut action, mut rule) = if cross_call {
+            (Action::Deny, "cross_call_secret".into())
+        } else if let Some(h) = hit {
             (Action::Deny, h.kind.to_string())
         } else {
             match self.engine_for(call.client_id.as_deref()) {
@@ -243,6 +310,22 @@ impl GatewayPipeline for Gateway {
                 ),
             }
         };
+        if action != Action::Deny && self.policy.with_defaults(|d| !d.session_rules.is_empty()) {
+            if let Some((sink_action, sink_rule)) = self.policy.session_sink(
+                |name| self.sessions.tainted(call.session.as_deref(), name),
+                &request.tool,
+            ) {
+                action = sink_action;
+                rule = sink_rule;
+            }
+        }
+        if (action == Action::Allow || action == Action::RequireApproval)
+            && self.policy.with_defaults(|d| !d.session_rules.is_empty())
+        {
+            for (name, _) in self.policy.source_rules(&request.tool, &request.arguments) {
+                self.sessions.mark_taint(call.session.as_deref(), &name);
+            }
+        }
         let observe = self.observe_enabled();
         let record = |decision| {
             self.record(Event {
@@ -295,40 +378,71 @@ impl GatewayPipeline for Gateway {
         overlap: &str,
     ) -> anyhow::Result<(Vec<u8>, String)> {
         let start = std::time::Instant::now();
-        let (redact, tools_list, max_description, pin) = self.policy.with_defaults(|d| {
-            (
-                d.redact_secrets_in_responses,
-                d.tools_list,
-                d.tools_list_max_description,
-                d.tools_list_pin.clone(),
-            )
-        });
+        let correlated = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("id").cloned())
+            .and_then(|id| self.sessions.take(session, &id))
+            .unwrap_or_default();
+        let tool_name = if correlated.tool.is_empty() {
+            ""
+        } else {
+            correlated.tool.as_str()
+        };
+        let client_id = correlated.client_id.as_str();
+        let (redact, tools_list, max_description, pin, tools_call, output_drift, cross_call) =
+            self.policy.with_defaults(|d| {
+                (
+                    d.redact_secrets_in_responses,
+                    d.tools_list,
+                    d.tools_list_max_description,
+                    d.tools_list_pin.as_deref().map(str::to_owned),
+                    d.tools_call,
+                    d.output_drift,
+                    d.cross_call_scan,
+                )
+            });
         let observe = self.observe_enabled();
         let mut data = bytes;
         let mut redacted = 0;
-        if redact || observe {
+        let complete_json = data.first() == Some(&b'{') || data.first() == Some(&b'[');
+        let session_overlap = if cross_call && overlap.is_empty() && !complete_json {
+            self.sessions.response_window(session)
+        } else {
+            String::new()
+        };
+        let overlap = if overlap.is_empty() {
+            session_overlap.as_str()
+        } else {
+            overlap
+        };
+        if redact || observe || cross_call {
             let (filtered, count) = self.policy.with_secrets(|secrets| {
                 scanner::response_with_overlap_cfg(data.clone(), overlap, secrets)
             })?;
             redacted = count;
             if count > 0 {
-                let decision = if observe { "observe_redact" } else { "redact" };
-                anyhow::ensure!(
-                    self.record(Event {
-                        session: session.unwrap_or("default"),
-                        direction: "response",
-                        tool: "",
-                        args: &Value::Null,
-                        decision,
-                        rule: "redact_secrets_in_responses",
-                        redacted: count,
-                        latency_us: start.elapsed().as_micros() as u64,
-                        client_id: "",
-                    }),
-                    "audit failure"
-                );
-                if !observe {
-                    data = filtered;
+                if redact || observe {
+                    let decision = if observe { "observe_redact" } else { "redact" };
+                    anyhow::ensure!(
+                        self.record(Event {
+                            session: session.unwrap_or("default"),
+                            direction: "response",
+                            tool: tool_name,
+                            args: &Value::Null,
+                            decision,
+                            rule: "redact_secrets_in_responses",
+                            redacted: count,
+                            latency_us: start.elapsed().as_micros() as u64,
+                            client_id,
+                        }),
+                        "audit failure"
+                    );
+                    if !observe && redact {
+                        data = filtered;
+                    }
+                }
+                for name in self.policy.secret_source_rules() {
+                    self.sessions.mark_taint(session, &name);
                 }
             }
         }
@@ -360,11 +474,97 @@ impl GatewayPipeline for Gateway {
                 rule,
                 redacted,
                 latency_us: start.elapsed().as_micros() as u64,
-                client_id: "",
+                client_id,
             });
             if tools_list == ToolsListMode::Block && !observe {
                 data = inspected;
             }
+        }
+        if tools_call != ResponseMode::Off {
+            let (inspected, findings) = inspect::inspect_tool_result(&data, tools_call)?;
+            if !findings.is_empty() {
+                let rule = findings[0].rule;
+                let decision = match tools_call {
+                    ResponseMode::Block if !observe => "deny",
+                    ResponseMode::Warn | ResponseMode::Block | ResponseMode::Off => {
+                        if observe {
+                            "observe_deny"
+                        } else {
+                            "warn"
+                        }
+                    }
+                };
+                tracing::warn!(
+                    rule,
+                    count = findings.len(),
+                    "tools/call inspection finding"
+                );
+                self.record(Event {
+                    session: session.unwrap_or("default"),
+                    direction: "response",
+                    tool: if tool_name.is_empty() {
+                        "tools/call"
+                    } else {
+                        tool_name
+                    },
+                    args: &Value::Null,
+                    decision,
+                    rule,
+                    redacted,
+                    latency_us: start.elapsed().as_micros() as u64,
+                    client_id,
+                });
+                if tools_call == ResponseMode::Block && !observe {
+                    data = inspected;
+                }
+            }
+        }
+        if output_drift != ResponseMode::Off {
+            if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+                if value.get("result").is_some() && value.pointer("/result/tools").is_none() {
+                    let shape = session::json_shape(value.get("result").unwrap_or(&Value::Null));
+                    let drifted = if let Some(baseline) = self.policy.baseline() {
+                        baseline
+                            .tools
+                            .get(tool_name)
+                            .is_some_and(|entry| baseline::drift(entry, &value))
+                    } else if !tool_name.is_empty() {
+                        self.sessions.observe_shape(tool_name, &shape).is_some()
+                    } else {
+                        false
+                    };
+                    if drifted {
+                        let decision = match output_drift {
+                            ResponseMode::Block if !observe => "deny",
+                            _ if observe => "observe_deny",
+                            _ => "warn",
+                        };
+                        self.record(Event {
+                            session: session.unwrap_or("default"),
+                            direction: "response",
+                            tool: tool_name,
+                            args: &Value::Null,
+                            decision,
+                            rule: "output_drift",
+                            redacted,
+                            latency_us: start.elapsed().as_micros() as u64,
+                            client_id,
+                        });
+                        if output_drift == ResponseMode::Block && !observe {
+                            let id = value.get("id").cloned().unwrap_or(Value::Null);
+                            data = serde_json::to_vec(&jsonrpc::error(
+                                id,
+                                -32001,
+                                "Denied by wardgate",
+                            ))?;
+                        }
+                    }
+                }
+            }
+        }
+        if cross_call {
+            self.sessions
+                .push_response(session, &String::from_utf8_lossy(&data));
         }
         let tail = scanner::tail_overlap(&data);
         Ok((data, tail))
@@ -396,11 +596,17 @@ pub async fn process_as(
     };
     match jsonrpc::inspect(&message) {
         Err(e) => Disposition::Reply(e),
-        Ok(None) => Disposition::Forward(message.to_string().into_bytes()),
+        Ok(None) => {
+            remember_passthrough(pipeline, &message, session, client_id);
+            Disposition::Forward(message.to_string().into_bytes())
+        }
         Ok(Some(mut call)) => {
             call.session = session.map(str::to_owned);
             call.client_id = client_id.filter(|c| !c.is_empty()).map(str::to_owned);
             if pipeline.authorize(&call).await {
+                if let Some(id) = &call.id {
+                    pipeline.remember_request(session, client_id, id, &call.request.tool);
+                }
                 Disposition::Forward(message.to_string().into_bytes())
             } else if let Some(id) = call.id {
                 Disposition::Reply(jsonrpc::error(id, -32001, "Denied by wardgate"))
@@ -409,4 +615,26 @@ pub async fn process_as(
             }
         }
     }
+}
+fn remember_passthrough(
+    pipeline: &dyn GatewayPipeline,
+    message: &Value,
+    session: Option<&str>,
+    client_id: Option<&str>,
+) {
+    let Some(id) = message.get("id") else {
+        return;
+    };
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    let tool = if method == "tools/call" {
+        message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or(method)
+    } else {
+        method
+    };
+    pipeline.remember_request(session, client_id, id, tool);
 }

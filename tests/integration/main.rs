@@ -97,7 +97,7 @@ impl Fixture {
             vec![
                 ("allow".into(), "echo".into(), 0),
                 ("deny".into(), "shell_exec".into(), 0),
-                ("redact".into(), "".into(), 1)
+                ("redact".into(), "echo".into(), 1)
             ]
         );
     }
@@ -250,6 +250,8 @@ async fn exercise(sse: bool) {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let calls = seen.clone();

@@ -32,6 +32,8 @@ tools:
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        sessions: Default::default(),
+        otel: None,
     };
     let args = json!({"path":"/srv/data/report.txt"});
     let denied = json!({"path":"/srv/data/.env"});

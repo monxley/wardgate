@@ -1,7 +1,7 @@
 use super::checkpoint::{self, Checkpoint};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path, path::PathBuf, time::Duration};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WitnessReceipt {
@@ -84,6 +84,7 @@ pub fn verify_receipts(
     let mut size = None;
     let mut root = None;
     let mut ids = std::collections::BTreeSet::new();
+    let mut notes = std::collections::BTreeSet::new();
     for receipt in receipts {
         let parsed = verify_receipt(receipt, pubkey)?;
         if let Some(expected) = &origin {
@@ -101,9 +102,48 @@ pub fn verify_receipts(
         let id = receipt
             .witness_id
             .clone()
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| receipt.origin.clone());
         anyhow::ensure!(ids.insert(id), "duplicate witness identity");
+        if let Some(note) = &receipt.witness_note {
+            anyhow::ensure!(notes.insert(note.clone()), "duplicate witness receipt");
+        }
     }
+    anyhow::ensure!(
+        ids.len() >= min_witnesses,
+        "need at least {min_witnesses} distinct witnesses"
+    );
+    Ok(())
+}
+
+pub fn verify_receipts_with_keys(
+    receipts: &[WitnessReceipt],
+    pubkey: Option<&Path>,
+    min_witnesses: usize,
+    witness_pubkeys: &[PathBuf],
+) -> Result<()> {
+    verify_receipts(receipts, pubkey, min_witnesses)?;
+    if witness_pubkeys.is_empty() {
+        return Ok(());
+    }
+    let mut used = std::collections::BTreeSet::new();
+    for receipt in receipts {
+        let mut matched = None;
+        for (i, path) in witness_pubkeys.iter().enumerate() {
+            if super::witness_server::verify_signed_note(receipt, path).is_ok() {
+                matched = Some(i);
+                break;
+            }
+        }
+        let Some(i) = matched else {
+            anyhow::bail!("witness receipt did not match a trusted witness key");
+        };
+        anyhow::ensure!(used.insert(i), "duplicate witness key");
+    }
+    anyhow::ensure!(
+        used.len() >= min_witnesses,
+        "need at least {min_witnesses} distinct trusted witness keys"
+    );
     Ok(())
 }
 

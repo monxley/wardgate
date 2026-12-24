@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 — 2026-12-24
+
+Response integrity, session taint, preflight and quorum release. Existing v0.1–v0.3 policies, pins, checkpoints and witness receipts remain valid. Production checkpoints stay Ed25519 + BLAKE3.
+
+### Added
+
+- Response-side audit events correlate the originating `tool_name` from in-flight JSON-RPC ids across stdio, Streamable HTTP and SSE.
+- Opt-in `defaults.tools_call` and `defaults.output_drift` modes (`off|warn|block`) plus `wardgate baseline generate|verify`.
+- Declarative `defaults.session_rules` for source/sink taint, cleared on session close and kept across `SIGHUP`.
+- Cross-call secret scanning over a bounded rolling window (`defaults.cross_call_scan`, default true).
+- `wardgate preflight` and wrap/run `--preflight` invoke an installed `skill-gate` without bundling Python.
+- Repeatable `--witness` with publish-time `--min-witnesses`, duplicate receipt rejection, and optional distinct `--witness-pubkey` files.
+- Opt-in `--otel-endpoint` OTLP/JSON export of decision metadata.
+
+### Compatibility
+
+- v0.3 YAML that omits the new fields keeps previous `tools/call` inspection and drift behavior (`off`).
+- Cross-call scanning is enabled by default and can deny a secret split across two consecutive calls that v0.3 would have forwarded.
+- Taint state is not written to `--quota-state`.
+
+### Unchanged
+
+- Default builds remain Ed25519 + BLAKE3. `pq-preview` is still a deterministic test adapter, not ML-DSA. Production `ml-dsa-65` stays rejected.
+
 ## 0.3.0 — 2026-12-23
 
 Operational, identity, witness and policy-DX release. Existing v0.1/v0.2 logs, checkpoints and YAML policies remain valid. Production checkpoints stay Ed25519 + BLAKE3.

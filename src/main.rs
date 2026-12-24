@@ -14,9 +14,12 @@ use url::Url;
 use wardgate::{
     approval::{ApprovalGate, TtyApprovalGate, WebhookApprovalGate},
     audit::{self, checkpoint::Publisher, log::load_leaves, proof, report, AuditLog},
+    baseline,
     identity::Authn,
     init, inspect,
+    otel::Exporter,
     policy::{diff, testdata, PolicyEngine},
+    preflight::{self, FailOn},
     transport::{self, Gateway},
 };
 use zeroize::Zeroizing;
@@ -93,6 +96,22 @@ enum Commands {
         #[command(subcommand)]
         command: PinCmd,
     },
+    /// Generate or verify tools/call output-shape baselines.
+    Baseline {
+        #[command(subcommand)]
+        command: BaselineCmd,
+    },
+    /// Run skill-gate as a static preflight scan.
+    Preflight {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        skill_gate_bin: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "block")]
+        fail_on: FailOnArg,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
     /// Summarize or export an audit log.
     Audit {
         #[command(subcommand)]
@@ -155,8 +174,8 @@ enum Commands {
         pubkey: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         min_witnesses: usize,
-        #[arg(long)]
-        witness_pubkey: Option<PathBuf>,
+        #[arg(long = "witness-pubkey")]
+        witness_pubkey: Vec<PathBuf>,
     },
     /// Run a minimal append-only checkpoint witness.
     WitnessServer {
@@ -251,6 +270,40 @@ enum ExportFormat {
     Sarif,
 }
 #[derive(Clone, Copy, ValueEnum)]
+enum FailOnArg {
+    Warn,
+    Block,
+}
+impl From<FailOnArg> for FailOn {
+    fn from(value: FailOnArg) -> Self {
+        match value {
+            FailOnArg::Warn => FailOn::Warn,
+            FailOnArg::Block => FailOn::Block,
+        }
+    }
+}
+#[derive(Subcommand)]
+enum BaselineCmd {
+    Generate {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        tool: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        deployment_key: Option<PathBuf>,
+    },
+    Verify {
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        tool: String,
+    },
+}
+#[derive(Clone, Copy, ValueEnum)]
 enum SyncMode {
     Strict,
     Batched,
@@ -279,10 +332,22 @@ struct Options {
     observe: bool,
     #[arg(long)]
     quota_state: Option<PathBuf>,
-    #[arg(long)]
-    witness: Option<String>,
+    #[arg(long = "witness")]
+    witness: Vec<String>,
     #[arg(long, default_value_t = 10)]
     witness_timeout_secs: u64,
+    #[arg(long, default_value_t = 1)]
+    min_witnesses: usize,
+    #[arg(long)]
+    otel_endpoint: Option<String>,
+    #[arg(long)]
+    preflight: Option<PathBuf>,
+    #[arg(long)]
+    skill_gate_bin: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "block")]
+    fail_on: FailOnArg,
+    #[arg(long, default_value_t = 30)]
+    preflight_timeout_secs: u64,
 }
 fn load(path: &Path) -> Result<PolicyEngine> {
     PolicyEngine::from_yaml(&fs::read_to_string(path)?)
@@ -290,6 +355,15 @@ fn load(path: &Path) -> Result<PolicyEngine> {
 }
 impl Options {
     fn gateway(self) -> Result<Gateway> {
+        if let Some(path) = &self.preflight {
+            let bin = preflight::resolve_bin(self.skill_gate_bin.as_deref())?;
+            preflight::scan(
+                &bin,
+                path,
+                self.fail_on.into(),
+                Duration::from_secs(self.preflight_timeout_secs),
+            )?;
+        }
         let publish = self.checkpoint.is_some() || self.checkpoint_sink.is_some();
         ensure!(
             self.audit_log.is_some()
@@ -332,9 +406,17 @@ impl Options {
             .signing_key
             .map(|key| {
                 let publisher = Publisher::new(&key, self.checkpoint, self.checkpoint_sink)?;
-                if let Some(url) = self.witness {
-                    publisher.with_witness(url, Duration::from_secs(self.witness_timeout_secs))
+                if !self.witness.is_empty() {
+                    publisher.with_witnesses(
+                        self.witness,
+                        Duration::from_secs(self.witness_timeout_secs),
+                        self.min_witnesses,
+                    )
                 } else {
+                    ensure!(
+                        self.min_witnesses <= 1,
+                        "--min-witnesses requires --witness endpoints"
+                    );
                     Ok(publisher)
                 }
             })
@@ -352,6 +434,9 @@ impl Options {
             .transpose()?;
         let mut gateway = Gateway::new(policy, approval, audit, self.observe);
         gateway.policy_path = Some(self.policy);
+        if let Some(endpoint) = self.otel_endpoint {
+            gateway.otel = Some(Exporter::start(&endpoint)?);
+        }
         Ok(gateway)
     }
 }
@@ -559,6 +644,69 @@ async fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Preflight {
+            path,
+            skill_gate_bin,
+            fail_on,
+            timeout_secs,
+        } => {
+            let bin = preflight::resolve_bin(skill_gate_bin.as_deref())?;
+            let report = preflight::scan(
+                &bin,
+                &path,
+                fail_on.into(),
+                Duration::from_secs(timeout_secs),
+            )?;
+            print!("{}", report.stdout);
+            if !report.stdout.ends_with('\n') {
+                println!();
+            }
+            Ok(())
+        }
+        Commands::Baseline { command } => match command {
+            BaselineCmd::Generate {
+                from,
+                tool,
+                out,
+                deployment_key,
+            } => {
+                ensure!(!out.try_exists()?, "{} already exists", out.display());
+                let value: serde_json::Value = serde_json::from_slice(&fs::read(from)?)?;
+                let key = deployment_key
+                    .as_deref()
+                    .map(|path| -> Result<[u8; 32]> {
+                        let bytes = fs::read(path)?;
+                        bytes
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("expected raw 32-byte key"))
+                    })
+                    .transpose()?;
+                baseline::write(
+                    &out,
+                    &baseline::generate_from_value(&tool, &value, key.as_ref())?,
+                )?;
+                println!("wrote baseline {}", out.display());
+                Ok(())
+            }
+            BaselineCmd::Verify {
+                baseline: baseline_path,
+                from,
+                tool,
+            } => {
+                let loaded = baseline::load(&baseline_path)?;
+                let value: serde_json::Value = serde_json::from_slice(&fs::read(from)?)?;
+                let entry = loaded
+                    .tools
+                    .get(&tool)
+                    .ok_or_else(|| anyhow::anyhow!("tool {tool} is not in the baseline"))?;
+                ensure!(
+                    !baseline::drift(entry, &value),
+                    "output shape drift for {tool}"
+                );
+                println!("baseline valid");
+                Ok(())
+            }
+        },
         Commands::Pin { command } => match command {
             PinCmd::Generate { from, out } => {
                 ensure!(!out.try_exists()?, "{} already exists", out.display());
@@ -733,11 +881,15 @@ async fn main() -> Result<()> {
                 .map(|path| audit::witness::load_receipt(path))
                 .collect();
             let loaded = loaded?;
-            audit::witness::verify_receipts(&loaded, pubkey.as_deref(), min_witnesses)?;
-            if let Some(path) = witness_pubkey {
-                for item in &loaded {
-                    audit::witness_server::verify_signed_note(item, &path)?;
-                }
+            if witness_pubkey.is_empty() {
+                audit::witness::verify_receipts(&loaded, pubkey.as_deref(), min_witnesses)?;
+            } else {
+                audit::witness::verify_receipts_with_keys(
+                    &loaded,
+                    pubkey.as_deref(),
+                    min_witnesses,
+                    &witness_pubkey,
+                )?;
             }
             println!("witness receipt valid");
             Ok(())
