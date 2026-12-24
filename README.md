@@ -57,6 +57,24 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 `--auth-tokens-file` maps hashed or plaintext tokens to a `client_id` for multi-client HTTP deployments. Raw tokens are never logged. Reload a running gateway with `SIGHUP` after editing the policy file; an invalid file leaves the previous policy in place.
 
+## Live Demo (v0.4.0)
+
+Captured from the published `v0.4.0` release binary (`wardgate-linux-x86_64`) against a local `stdio` MCP test server. Secrets in the transcripts are synthetic; `AKIAIOSFODNN7EXAMPLE` is the official AWS documentation example key.
+
+![Release checksums, skill-gate preflight, output baseline, and drift deny](docs/assets/v0.4-01-preflight-and-drift.png)
+
+Checksum verification, `preflight` PASS/BLOCK, baseline generate, and `output_drift` deny on the third `query_status` call.
+
+![Wrap session showing tools/call inspection, redaction, session taint, and cross-call secret deny](docs/assets/v0.4-02-runtime-blocks.png)
+
+`tools/call` Unicode inspection, response redaction, session taint after `fs_read`, and a secret split across two `note_append` calls.
+
+![Signed Merkle audit response events, summary, and verify](docs/assets/v0.4-03-audit-verify.png)
+
+Response audit events from a 13-entry log, `audit summary`, successful `verify`, and tamper detection against a rewritten log.
+
+Note on `verify`: `--checkpoint` is required for tamper detection against a rewritten log. `output_drift` hashes JSON structure rather than free-text `content[].text`.
+
 ## Policy DX
 
 ```sh
