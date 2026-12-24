@@ -1,4 +1,4 @@
-use super::schema::{Action, Policy, Rule};
+use super::schema::{Action, Policy, Rule, UnicodeCheckMode};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +69,18 @@ pub fn diff(old: &Policy, new: &Policy) -> Vec<PolicyChange> {
             detail: "response redaction enabled".into(),
         });
     }
+    unicode_mode_change(
+        &mut out,
+        "defaults.unicode_check",
+        old.defaults.unicode_check,
+        new.defaults.unicode_check,
+    );
+    exemption_change(
+        &mut out,
+        "defaults.unicode_exemptions",
+        &old.defaults.unicode_exemptions,
+        &new.defaults.unicode_exemptions,
+    );
     let old_tools: BTreeMap<_, _> = old.tools.iter().map(|r| (r.name.as_str(), r)).collect();
     let new_tools: BTreeMap<_, _> = new.tools.iter().map(|r| (r.name.as_str(), r)).collect();
     for name in old_tools
@@ -129,6 +141,71 @@ fn rule_diff(out: &mut Vec<PolicyChange>, name: &str, old: &Rule, new: &Rule) {
         &new.args_deny,
         false,
     );
+    unicode_mode_change(
+        out,
+        &format!("tools.{name}.unicode_check"),
+        old.unicode_check.unwrap_or(UnicodeCheckMode::Inherit),
+        new.unicode_check.unwrap_or(UnicodeCheckMode::Inherit),
+    );
+    exemption_change(
+        out,
+        &format!("tools.{name}.unicode_exemptions"),
+        &old.unicode_exemptions,
+        &new.unicode_exemptions,
+    );
+}
+
+fn unicode_rank(mode: UnicodeCheckMode) -> u8 {
+    match mode {
+        UnicodeCheckMode::Off => 0,
+        UnicodeCheckMode::Inherit | UnicodeCheckMode::Warn => 1,
+        UnicodeCheckMode::Block => 2,
+    }
+}
+
+fn unicode_mode_change(
+    out: &mut Vec<PolicyChange>,
+    path: &str,
+    old: UnicodeCheckMode,
+    new: UnicodeCheckMode,
+) {
+    if old == new {
+        return;
+    }
+    let kind = match unicode_rank(new).cmp(&unicode_rank(old)) {
+        std::cmp::Ordering::Less => ChangeKind::Widened,
+        std::cmp::Ordering::Greater => ChangeKind::Narrowed,
+        std::cmp::Ordering::Equal => ChangeKind::Changed,
+    };
+    out.push(PolicyChange {
+        kind,
+        path: path.into(),
+        detail: format!("{old:?} -> {new:?}"),
+    });
+}
+
+fn exemption_change(
+    out: &mut Vec<PolicyChange>,
+    path: &str,
+    old: &[crate::policy::schema::UnicodeExemption],
+    new: &[crate::policy::schema::UnicodeExemption],
+) {
+    let old: BTreeSet<_> = old.iter().map(|e| e.as_str()).collect();
+    let new: BTreeSet<_> = new.iter().map(|e| e.as_str()).collect();
+    for item in new.difference(&old) {
+        out.push(PolicyChange {
+            kind: ChangeKind::Widened,
+            path: path.into(),
+            detail: format!("added {item}"),
+        });
+    }
+    for item in old.difference(&new) {
+        out.push(PolicyChange {
+            kind: ChangeKind::Narrowed,
+            path: path.into(),
+            detail: format!("removed {item}"),
+        });
+    }
 }
 
 fn action_change(out: &mut Vec<PolicyChange>, path: &str, old: Action, new: Action) {

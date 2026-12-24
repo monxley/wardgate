@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.4.1-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.5.0-orange.svg)](#benchmarks)
 
 **English** · [Русский](README.ru.md)
 
@@ -168,6 +168,16 @@ defaults:
 
 `--observe` records would-be `tools_call` or drift blocks as `observe_deny` and still forwards the original response. Session taint lives in memory: closing the session clears it, `SIGHUP` keeps it, and `--quota-state` does not persist it.
 
+v0.5 inspects Unicode with neighbouring-character context so Persian ZWNJ, Indic ZWJ, emoji sequences and ordinary multilingual letters stay quiet, while Trojan Source overrides and ASCII-adjacent joiners still fire. Soft hyphens, a leading BOM, RTL marks and balanced RTL isolates warn instead of blocking. On the 52-sample corpus the v0.4 range check produced **16/32** false positives and **20/20** true positives; v0.5 produced **8/32** warn-or-block false positives, **0/32** block false positives, and **20/20** true positives. Reproduce with `cargo test --locked --test unicode_corpus -- --nocapture`. Configuration, residual risk and per-tool `unicode_check` overrides are in [docs/unicode-multilingual.md](docs/unicode-multilingual.md).
+
+```yaml
+defaults:
+  tools_call: warn
+  unicode_check: inherit
+tools:
+  - {name: fetch_page, action: allow, unicode_check: warn, unicode_exemptions: [soft_hyphen, bom]}
+```
+
 Optional static preflight, before wrap or rollout:
 
 ```sh
@@ -250,7 +260,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Verification & ADRs
 
-Local test suite (`cargo test`): **138/138 passed** (43 unit tests, 80 attack-suite scenarios, 10 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**139** with that feature).
+Local test suite (`cargo test`): **158/158 passed** (54 unit tests, 87 attack-suite scenarios, 10 CLI tests, 3 integration tests, 2 Unicode corpus tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**159** with that feature).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
@@ -258,12 +268,14 @@ Architecture Decision Records:
 - [ADR 003 — Merkle audit log & Ciphra bridge](docs/adr/003-merkle-audit-log.md)
 - [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
 - [ADR 005 — v0.4 response integrity, taint and preflight](docs/adr/005-v0.4-response-integrity-taint-preflight.md)
+- [ADR 006 — v0.5 contextual Unicode inspection](docs/adr/006-v0.5-contextual-unicode.md)
+- [Multilingual Unicode inspection](docs/unicode-multilingual.md)
 
 ## Security & Ciphra synergy
 
 Keep the gateway on the only path to the server. Protect HTTP access and retain independent checkpoints. A local log alone cannot protect against full host or signing-key compromise. See [SECURITY.md](SECURITY.md) for threat boundaries and vulnerability disclosure.
 
-[ADR 003](docs/adr/003-merkle-audit-log.md) records the v0.2 proof CLI, optional witness receipts, and the Ciphra / ML-DSA-65 boundary. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) records policy reload, multi-client identity, schema pins and the first-party witness server. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) records response correlation, output drift, session taint, skill-gate preflight and witness quorum. Production checkpoints remain Ed25519. `wardgate ciphra-bridge` emits a transition record; it does not perform post-quantum signing. Optional `--admin-listen` serves `/healthz`, `/readyz` and `/metrics` off the proxy listener.
+[ADR 003](docs/adr/003-merkle-audit-log.md) records the v0.2 proof CLI, optional witness receipts, and the Ciphra / ML-DSA-65 boundary. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) records policy reload, multi-client identity, schema pins and the first-party witness server. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) records response correlation, output drift, session taint, skill-gate preflight and witness quorum. [ADR 006](docs/adr/006-v0.5-contextual-unicode.md) records contextual Unicode inspection and the multilingual corpus. Production checkpoints remain Ed25519. `wardgate ciphra-bridge` emits a transition record; it does not perform post-quantum signing. Optional `--admin-listen` serves `/healthz`, `/readyz` and `/metrics` off the proxy listener.
 
 ## Related projects
 

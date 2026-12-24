@@ -225,13 +225,23 @@ pub fn response_with_overlap_cfg(
 }
 pub fn tail_overlap(bytes: &[u8]) -> String {
     let s = String::from_utf8_lossy(bytes);
-    let start = s.len().saturating_sub(48);
+    let mut start = s.len().saturating_sub(48);
+    while start > 0 && !s.is_char_boundary(start) {
+        start -= 1;
+    }
     s[start..].to_owned()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn tail_overlap_respects_utf8_boundaries() {
+        let text = "می‌خواهم 👩‍💻 नमस्ते and more padding to exceed the window";
+        let tail = tail_overlap(text.as_bytes());
+        assert!(text.ends_with(&tail));
+        assert!(tail.is_char_boundary(0));
+    }
     #[test]
     fn secrets_and_context() {
         let stripe_fixture = ["sk", "live", "abcdefghijklmnopqrstuvwxyz"].join("_");

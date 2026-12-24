@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.4.1-orange.svg)](#бенчмарки)
+[![Release](https://img.shields.io/badge/version-0.5.0-orange.svg)](#бенчмарки)
 
 [English](README.md) · **Русский**
 
@@ -168,6 +168,8 @@ defaults:
 
 `--observe` записывает потенциальные блокировки `tools_call` или drift как `observe_deny` и всё равно пересылает исходный ответ. Session taint живёт в памяти: закрытие сессии его сбрасывает, `SIGHUP` сохраняет, `--quota-state` его не пишет.
 
+v0.5 проверяет Unicode с учётом соседних символов: персидский ZWNJ, индийский ZWJ, emoji-последовательности и обычные многоязычные буквы больше не шумят, а Trojan Source и joiners рядом с ASCII по-прежнему срабатывают. Мягкие переносы, ведущий BOM, RTL-метки и сбалансированные RTL-изоляты дают `warn`, а не блокировку. На корпусе из 52 образцов проверка диапазонов v0.4 дала **16/32** ложных срабатываний и **20/20** истинных; v0.5 дала **8/32** ложных `warn`/`block`, **0/32** ложных блокировок и **20/20** истинных. Повтор: `cargo test --locked --test unicode_corpus -- --nocapture`. Настройка, остаточный риск и переопределения `unicode_check` для отдельных tools — в [docs/unicode-multilingual.md](docs/unicode-multilingual.md).
+
 Опциональный статический preflight до wrap или rollout:
 
 ```sh
@@ -250,7 +252,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Проверка и ADR
 
-Локальный набор тестов (`cargo test`): **138/138 passed** (43 unit-теста, 80 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**139** с этой фичей).
+Локальный набор тестов (`cargo test`): **158/158 passed** (54 unit-теста, 87 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**159** с этой фичей).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
@@ -258,12 +260,14 @@ Architecture Decision Records:
 - [ADR 003 — Merkle audit log & Ciphra bridge](docs/adr/003-merkle-audit-log.md)
 - [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
 - [ADR 005 — v0.4 response integrity, taint and preflight](docs/adr/005-v0.4-response-integrity-taint-preflight.md)
+- [ADR 006 — v0.5 contextual Unicode inspection](docs/adr/006-v0.5-contextual-unicode.md)
+- [Multilingual Unicode inspection](docs/unicode-multilingual.md)
 
 ## Безопасность и связка с Ciphra
 
 Держите шлюз единственным путём к серверу. Защитите HTTP-доступ и храните независимые checkpoint. Одного локального журнала недостаточно при полной компрометации хоста или ключа подписи. Границы угроз и порядок раскрытия уязвимостей — в [SECURITY.md](SECURITY.md).
 
-[ADR 003](docs/adr/003-merkle-audit-log.md) фиксирует CLI доказательств v0.2, опциональные witness-квитанции и границу Ciphra / ML-DSA-65. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) фиксирует reload политики, идентичность нескольких клиентов, пины схемы и собственный witness-сервер. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) фиксирует корреляцию ответов, output drift, session taint, preflight skill-gate и кворум witness. Продакшен-checkpoint остаются Ed25519. `wardgate ciphra-bridge` выпускает запись перехода; постквантовую подпись он не выполняет. Опциональный `--admin-listen` отдаёт `/healthz`, `/readyz` и `/metrics` отдельно от proxy-слушателя.
+[ADR 003](docs/adr/003-merkle-audit-log.md) фиксирует CLI доказательств v0.2, опциональные witness-квитанции и границу Ciphra / ML-DSA-65. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) фиксирует reload политики, идентичность нескольких клиентов, пины схемы и собственный witness-сервер. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) фиксирует корреляцию ответов, output drift, session taint, preflight skill-gate и кворум witness. [ADR 006](docs/adr/006-v0.5-contextual-unicode.md) фиксирует контекстную Unicode-проверку и многоязычный корпус. Продакшен-checkpoint остаются Ed25519. `wardgate ciphra-bridge` выпускает запись перехода; постквантовую подпись он не выполняет. Опциональный `--admin-listen` отдаёт `/healthz`, `/readyz` и `/metrics` отдельно от proxy-слушателя.
 
 ## Связанные проекты
 

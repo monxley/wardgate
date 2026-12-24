@@ -35,6 +35,46 @@ pub enum ResponseMode {
     Block,
 }
 
+/// Per-tool or default Unicode inspection mode.
+/// `inherit` keeps the parent `tools_list` / `tools_call` mode.
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum UnicodeCheckMode {
+    #[default]
+    Inherit,
+    Off,
+    Warn,
+    Block,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum UnicodeExemption {
+    Zwj,
+    Zwnj,
+    SoftHyphen,
+    Lrm,
+    Rlm,
+    Isolate,
+    Bom,
+    Zwsp,
+}
+
+impl UnicodeExemption {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zwj => "zwj",
+            Self::Zwnj => "zwnj",
+            Self::SoftHyphen => "soft_hyphen",
+            Self::Lrm => "lrm",
+            Self::Rlm => "rlm",
+            Self::Isolate => "isolate",
+            Self::Bom => "bom",
+            Self::Zwsp => "zwsp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -74,6 +114,10 @@ pub struct Defaults {
     pub cross_call_scan: bool,
     /// Declarative session taint / sequence rules.
     pub session_rules: Vec<SessionRule>,
+    /// Unicode inspection override. Omit or `inherit` to follow `tools_list` / `tools_call`.
+    pub unicode_check: UnicodeCheckMode,
+    /// Skip named Unicode classes globally. Prefer contextual defaults unless a tool needs this.
+    pub unicode_exemptions: Vec<UnicodeExemption>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -95,6 +139,8 @@ impl Default for Defaults {
             output_baseline: None,
             cross_call_scan: true,
             session_rules: Vec::new(),
+            unicode_check: UnicodeCheckMode::Inherit,
+            unicode_exemptions: Vec::new(),
         }
     }
 }
@@ -147,6 +193,12 @@ pub struct Rule {
     pub domain_allow: Vec<String>,
     #[serde(default)]
     pub args_deny: Vec<String>,
+    /// Override Unicode inspection for this tool glob. Omit to inherit.
+    #[serde(default)]
+    pub unicode_check: Option<UnicodeCheckMode>,
+    /// Skip named Unicode classes for this tool. Empty means inherit defaults.
+    #[serde(default)]
+    pub unicode_exemptions: Vec<UnicodeExemption>,
 }
 
 pub fn compile_secret_regex(pattern: &str) -> Result<regex::Regex> {
@@ -216,6 +268,10 @@ impl Policy {
             }
         }
         ensure!(
+            d.unicode_exemptions.len() <= 16,
+            "too many unicode_exemptions"
+        );
+        ensure!(
             d.secret_patterns.len() <= MAX_SECRET_PATTERNS,
             "too many secret_patterns"
         );
@@ -274,6 +330,10 @@ impl Policy {
             {
                 ensure!(!p.trim().is_empty(), "empty matcher");
             }
+            ensure!(
+                r.unicode_exemptions.len() <= 16,
+                "too many unicode_exemptions"
+            );
             for p in r.path_allow.iter().chain(&r.path_deny) {
                 ensure!(
                     p.starts_with('/') || p.starts_with('*'),

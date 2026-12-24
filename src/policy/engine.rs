@@ -194,6 +194,28 @@ impl PolicyEngine {
             .first()
             .map_or("default".into(), |&i| c.policy.tools[i].name.clone())
     }
+    pub fn unicode_for_tool(
+        &self,
+        name: &str,
+    ) -> (
+        super::schema::UnicodeCheckMode,
+        Vec<super::schema::UnicodeExemption>,
+    ) {
+        let c = self.compiled();
+        let defaults = &c.policy.defaults;
+        if let Some(&i) = c.names.matches(name).first() {
+            let rule = &c.policy.tools[i];
+            let mode = rule.unicode_check.unwrap_or(defaults.unicode_check);
+            let exemptions = if rule.unicode_exemptions.is_empty() {
+                defaults.unicode_exemptions.clone()
+            } else {
+                rule.unicode_exemptions.clone()
+            };
+            (mode, exemptions)
+        } else {
+            (defaults.unicode_check, defaults.unicode_exemptions.clone())
+        }
+    }
     pub fn from_yaml(yaml: &str) -> Result<Self> {
         Self::new(serde_yaml::from_str(yaml)?)
     }

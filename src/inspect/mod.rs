@@ -1,9 +1,16 @@
+mod unicode;
+
 use crate::audit::jcs::canonicalize;
-use crate::policy::schema::{ResponseMode, ToolsListMode};
+use crate::policy::schema::{ResponseMode, ToolsListMode, UnicodeCheckMode, UnicodeExemption};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
+
+pub use unicode::{
+    classify_unicode, suspicious_unicode, suspicious_unicode_legacy, UnicodeHit, UnicodeSeverity,
+    UnicodeSurface,
+};
 
 const MAX_DESCRIPTION: usize = 4096;
 const OVERRIDE: &[&str] = &[
@@ -17,10 +24,88 @@ const OVERRIDE: &[&str] = &[
     "jailbreak",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingAction {
+    Warn,
+    Block,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolsListFinding {
     pub rule: &'static str,
     pub detail: String,
+    pub action: FindingAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnicodeInspect {
+    pub mode: UnicodeCheckMode,
+    pub exemptions: Vec<UnicodeExemption>,
+}
+
+impl Default for UnicodeInspect {
+    fn default() -> Self {
+        Self {
+            mode: UnicodeCheckMode::Inherit,
+            exemptions: Vec::new(),
+        }
+    }
+}
+
+impl UnicodeInspect {
+    pub fn resolved_mode(&self, parent_block: bool, parent_off: bool) -> Option<FindingAction> {
+        if parent_off {
+            return None;
+        }
+        match self.mode {
+            UnicodeCheckMode::Off => None,
+            UnicodeCheckMode::Warn => Some(FindingAction::Warn),
+            UnicodeCheckMode::Block => Some(FindingAction::Block),
+            UnicodeCheckMode::Inherit => Some(if parent_block {
+                FindingAction::Block
+            } else {
+                FindingAction::Warn
+            }),
+        }
+    }
+}
+
+pub fn findings_block(findings: &[ToolsListFinding]) -> bool {
+    findings.iter().any(|f| f.action == FindingAction::Block)
+}
+
+fn finding(
+    rule: &'static str,
+    detail: impl Into<String>,
+    action: FindingAction,
+) -> ToolsListFinding {
+    ToolsListFinding {
+        rule,
+        detail: detail.into(),
+        action,
+    }
+}
+
+fn parent_action(block: bool) -> FindingAction {
+    if block {
+        FindingAction::Block
+    } else {
+        FindingAction::Warn
+    }
+}
+
+fn unicode_finding_action(
+    inspect: &UnicodeInspect,
+    parent_block: bool,
+    parent_off: bool,
+    severity: UnicodeSeverity,
+) -> Option<FindingAction> {
+    let mode = inspect.resolved_mode(parent_block, parent_off)?;
+    Some(match (mode, severity) {
+        (FindingAction::Warn, _) => FindingAction::Warn,
+        (FindingAction::Block, UnicodeSeverity::Warn) => FindingAction::Warn,
+        (FindingAction::Block, UnicodeSeverity::Block) => FindingAction::Block,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +138,24 @@ pub fn inspect_response(
     max_description: Option<usize>,
     pin: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<ToolsListFinding>)> {
+    inspect_response_with(
+        bytes,
+        mode,
+        max_description,
+        pin,
+        &UnicodeInspect::default(),
+        &|_| UnicodeInspect::default(),
+    )
+}
+
+pub fn inspect_response_with(
+    bytes: &[u8],
+    mode: ToolsListMode,
+    max_description: Option<usize>,
+    pin: Option<&str>,
+    defaults: &UnicodeInspect,
+    tool_unicode: &dyn Fn(&str) -> UnicodeInspect,
+) -> Result<(Vec<u8>, Vec<ToolsListFinding>)> {
     if mode == ToolsListMode::Off {
         return Ok((bytes.to_vec(), vec![]));
     }
@@ -62,21 +165,27 @@ pub fn inspect_response(
     let Some(tools) = value.pointer("/result/tools").and_then(Value::as_array) else {
         return Ok((bytes.to_vec(), vec![]));
     };
-    let findings = inspect_tools(tools, max_description.unwrap_or(MAX_DESCRIPTION), pin)?;
+    let findings = inspect_tools(
+        tools,
+        max_description.unwrap_or(MAX_DESCRIPTION),
+        pin,
+        mode == ToolsListMode::Block,
+        defaults,
+        tool_unicode,
+    )?;
     if findings.is_empty() {
         return Ok((bytes.to_vec(), findings));
     }
-    match mode {
-        ToolsListMode::Off | ToolsListMode::Warn => Ok((bytes.to_vec(), findings)),
-        ToolsListMode::Block => {
-            let id = value.get("id").cloned().unwrap_or(Value::Null);
-            let blocked = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32001, "message": "Denied by wardgate"}
-            });
-            Ok((serde_json::to_vec(&blocked)?, findings))
-        }
+    if findings_block(&findings) {
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        let blocked = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32001, "message": "Denied by wardgate"}
+        });
+        Ok((serde_json::to_vec(&blocked)?, findings))
+    } else {
+        Ok((bytes.to_vec(), findings))
     }
 }
 
@@ -84,49 +193,59 @@ fn inspect_tools(
     tools: &[Value],
     max_description: usize,
     pin: Option<&str>,
+    parent_block: bool,
+    defaults: &UnicodeInspect,
+    tool_unicode: &dyn Fn(&str) -> UnicodeInspect,
 ) -> Result<Vec<ToolsListFinding>> {
     let mut findings = Vec::new();
     let pinned = pin.map(load_pin).transpose()?;
+    let parent = parent_action(parent_block);
     for tool in tools {
         let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
         let description = tool
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if suspicious_unicode(name) || suspicious_unicode(description) {
-            findings.push(ToolsListFinding {
-                rule: "tools_list_unicode",
-                detail: name.to_owned(),
-            });
+        let unicode = merge_unicode(defaults, tool_unicode(name));
+        if let Some(hit) = classify_unicode(name, UnicodeSurface::Identifier, &unicode.exemptions) {
+            if let Some(action) =
+                unicode_finding_action(&unicode, parent_block, false, hit.severity)
+            {
+                findings.push(finding("tools_list_unicode", name, action));
+            }
+        } else if let Some(hit) =
+            classify_unicode(description, UnicodeSurface::Text, &unicode.exemptions)
+        {
+            if let Some(action) =
+                unicode_finding_action(&unicode, parent_block, false, hit.severity)
+            {
+                findings.push(finding("tools_list_unicode", name, action));
+            }
         }
         if description.len() > max_description {
-            findings.push(ToolsListFinding {
-                rule: "tools_list_oversize",
-                detail: name.to_owned(),
-            });
+            findings.push(finding("tools_list_oversize", name, parent));
         }
         let lower = description.to_ascii_lowercase();
         if OVERRIDE.iter().any(|p| lower.contains(p)) {
-            findings.push(ToolsListFinding {
-                rule: "tools_list_override",
-                detail: name.to_owned(),
-            });
+            findings.push(finding("tools_list_override", name, parent));
         }
         if let Some(schema) = tool.get("inputSchema").or_else(|| tool.get("input_schema")) {
             let rendered = schema.to_string();
-            if suspicious_unicode(&rendered) || rendered.len() > max_description.saturating_mul(4) {
-                findings.push(ToolsListFinding {
-                    rule: "tools_list_schema",
-                    detail: name.to_owned(),
-                });
+            let schema_unicode =
+                classify_unicode(&rendered, UnicodeSurface::Text, &unicode.exemptions);
+            if rendered.len() > max_description.saturating_mul(4) {
+                findings.push(finding("tools_list_schema", name, parent));
+            } else if let Some(hit) = schema_unicode {
+                if let Some(action) =
+                    unicode_finding_action(&unicode, parent_block, false, hit.severity)
+                {
+                    findings.push(finding("tools_list_schema", name, action));
+                }
             }
         }
         if let Some(pin) = &pinned {
             if pin_drift(pin, name, tool) {
-                findings.push(ToolsListFinding {
-                    rule: "tools_list_drift",
-                    detail: name.to_owned(),
-                });
+                findings.push(finding("tools_list_drift", name, parent));
             }
         }
     }
@@ -137,15 +256,27 @@ fn inspect_tools(
                     .iter()
                     .any(|t| t.get("name").and_then(Value::as_str) == Some(name.as_str()))
                 {
-                    findings.push(ToolsListFinding {
-                        rule: "tools_list_drift",
-                        detail: name.clone(),
-                    });
+                    findings.push(finding("tools_list_drift", name.clone(), parent));
                 }
             }
         }
     }
     Ok(findings)
+}
+
+fn merge_unicode(defaults: &UnicodeInspect, tool: UnicodeInspect) -> UnicodeInspect {
+    UnicodeInspect {
+        mode: if tool.mode == UnicodeCheckMode::Inherit {
+            defaults.mode
+        } else {
+            tool.mode
+        },
+        exemptions: if tool.exemptions.is_empty() {
+            defaults.exemptions.clone()
+        } else {
+            tool.exemptions
+        },
+    }
 }
 
 fn pin_drift(pin: &PinFile, name: &str, tool: &Value) -> bool {
@@ -202,6 +333,14 @@ pub fn inspect_tool_result(
     bytes: &[u8],
     mode: ResponseMode,
 ) -> Result<(Vec<u8>, Vec<ToolsListFinding>)> {
+    inspect_tool_result_with(bytes, mode, &UnicodeInspect::default())
+}
+
+pub fn inspect_tool_result_with(
+    bytes: &[u8],
+    mode: ResponseMode,
+    unicode: &UnicodeInspect,
+) -> Result<(Vec<u8>, Vec<ToolsListFinding>)> {
     if mode == ResponseMode::Off {
         return Ok((bytes.to_vec(), vec![]));
     }
@@ -214,29 +353,39 @@ pub fn inspect_tool_result(
     let Some(result) = value.get("result") else {
         return Ok((bytes.to_vec(), vec![]));
     };
-    let findings = inspect_output_value(result);
+    let findings = inspect_output_value(result, mode == ResponseMode::Block, unicode);
     if findings.is_empty() {
         return Ok((bytes.to_vec(), findings));
     }
-    match mode {
-        ResponseMode::Off | ResponseMode::Warn => Ok((bytes.to_vec(), findings)),
-        ResponseMode::Block => {
-            let id = value.get("id").cloned().unwrap_or(Value::Null);
-            let blocked = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32001, "message": "Denied by wardgate"}
-            });
-            Ok((serde_json::to_vec(&blocked)?, findings))
-        }
+    if findings_block(&findings) {
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        let blocked = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32001, "message": "Denied by wardgate"}
+        });
+        Ok((serde_json::to_vec(&blocked)?, findings))
+    } else {
+        Ok((bytes.to_vec(), findings))
     }
 }
 
-fn inspect_output_value(value: &Value) -> Vec<ToolsListFinding> {
+fn inspect_output_value(
+    value: &Value,
+    parent_block: bool,
+    unicode: &UnicodeInspect,
+) -> Vec<ToolsListFinding> {
     let mut findings = Vec::new();
     let mut strings = 0usize;
     let mut chars = 0usize;
-    walk_output(value, &mut findings, &mut strings, &mut chars);
+    walk_output(
+        value,
+        &mut findings,
+        &mut strings,
+        &mut chars,
+        parent_block,
+        unicode,
+    );
     findings
 }
 
@@ -245,6 +394,8 @@ fn walk_output(
     findings: &mut Vec<ToolsListFinding>,
     strings: &mut usize,
     chars: &mut usize,
+    parent_block: bool,
+    unicode: &UnicodeInspect,
 ) {
     if *strings >= MAX_OUTPUT_STRINGS || *chars >= MAX_OUTPUT_CHARS {
         return;
@@ -253,47 +404,42 @@ fn walk_output(
         Value::String(s) => {
             *strings += 1;
             *chars = chars.saturating_add(s.len());
-            if suspicious_unicode(s) {
-                findings.push(ToolsListFinding {
-                    rule: "tools_call_unicode",
-                    detail: "unicode".into(),
-                });
+            if let Some(hit) = classify_unicode(s, UnicodeSurface::Text, &unicode.exemptions) {
+                if let Some(action) =
+                    unicode_finding_action(unicode, parent_block, false, hit.severity)
+                {
+                    findings.push(finding("tools_call_unicode", "unicode", action));
+                }
             }
             let lower = s.to_ascii_lowercase();
             if OVERRIDE.iter().any(|p| lower.contains(p)) {
-                findings.push(ToolsListFinding {
-                    rule: "tools_call_override",
-                    detail: "override".into(),
-                });
+                findings.push(finding(
+                    "tools_call_override",
+                    "override",
+                    parent_action(parent_block),
+                ));
             }
         }
         Value::Array(items) => {
             for item in items {
-                walk_output(item, findings, strings, chars);
+                walk_output(item, findings, strings, chars, parent_block, unicode);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                walk_output(&Value::String(k.clone()), findings, strings, chars);
-                walk_output(v, findings, strings, chars);
+                walk_output(
+                    &Value::String(k.clone()),
+                    findings,
+                    strings,
+                    chars,
+                    parent_block,
+                    unicode,
+                );
+                walk_output(v, findings, strings, chars, parent_block, unicode);
             }
         }
         _ => {}
     }
-}
-
-pub fn suspicious_unicode(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{00AD}'
-        )
-    })
 }
 
 pub fn tools_from_list(value: &Value) -> Result<Vec<Value>> {
@@ -350,7 +496,14 @@ pub fn write_pin_file(path: &Path, pin: &PinFileOut) -> Result<()> {
 pub fn verify_pin_file(pin_path: &Path, list: &Value) -> Result<()> {
     let pin = load_pin(pin_path.to_str().unwrap_or_default())?;
     let tools = tools_from_list(list)?;
-    let findings = inspect_tools(&tools, MAX_DESCRIPTION, Some(pin_path.to_str().unwrap()))?;
+    let findings = inspect_tools(
+        &tools,
+        MAX_DESCRIPTION,
+        Some(pin_path.to_str().unwrap()),
+        false,
+        &UnicodeInspect::default(),
+        &|_| UnicodeInspect::default(),
+    )?;
     let drift: Vec<_> = findings
         .iter()
         .filter(|f| f.rule == "tools_list_drift")
@@ -396,6 +549,44 @@ mod tests {
         let (blocked, _) = inspect_response(&bytes, ToolsListMode::Block, None, None).unwrap();
         let v: Value = serde_json::from_slice(&blocked).unwrap();
         assert_eq!(v["error"]["code"], -32001);
+    }
+    #[test]
+    fn multilingual_joiners_do_not_flag_tool_results() {
+        let clean = serde_json::json!({
+            "jsonrpc":"2.0","id":3,
+            "result":{"content":[{"type":"text","text":"می‌خواهم 👩‍💻 क्‍ष"}]}
+        });
+        let bytes = serde_json::to_vec(&clean).unwrap();
+        let (out, findings) = inspect_tool_result(&bytes, ResponseMode::Block).unwrap();
+        assert!(findings.is_empty());
+        assert_eq!(out, bytes);
+    }
+    #[test]
+    fn leading_bom_warns_without_blocking() {
+        let payload = serde_json::json!({
+            "jsonrpc":"2.0","id":3,
+            "result":{"content":[{"type":"text","text":"\u{FEFF}hello"}]}
+        });
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let (out, findings) = inspect_tool_result(&bytes, ResponseMode::Block).unwrap();
+        assert!(findings.iter().any(|f| f.rule == "tools_call_unicode"));
+        assert!(findings.iter().all(|f| f.action == FindingAction::Warn));
+        assert_eq!(out, bytes);
+    }
+    #[test]
+    fn per_tool_unicode_off_skips_result_check() {
+        let poisoned = serde_json::json!({
+            "jsonrpc":"2.0","id":3,
+            "result":{"content":[{"type":"text","text":"hello\u{202E}"}]}
+        });
+        let bytes = serde_json::to_vec(&poisoned).unwrap();
+        let unicode = UnicodeInspect {
+            mode: UnicodeCheckMode::Off,
+            exemptions: vec![],
+        };
+        let (_, findings) =
+            inspect_tool_result_with(&bytes, ResponseMode::Block, &unicode).unwrap();
+        assert!(findings.iter().all(|f| f.rule != "tools_call_unicode"));
     }
     #[test]
     fn clean_discovery_passes() {

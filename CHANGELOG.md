@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.0 — 2026-12-24
+
+Contextual Unicode inspection for multilingual MCP traffic, with a published before/after corpus benchmark. Existing v0.1–v0.4 policies remain valid. This change does not create a release tag.
+
+### Added
+
+- Contextual `suspicious_unicode` rules that allow legitimate ZWJ/ZWNJ in Persian, Indic and emoji text while still blocking ASCII-adjacent smuggling, joiner runs, Trojan Source overrides and identifier spoofing.
+- Warn-only handling for letter-bounded soft hyphens, a leading BOM, RTL-adjacent LRM/RLM, and balanced RTL bidi isolates.
+- `defaults.unicode_check`, `defaults.unicode_exemptions`, and per-tool `unicode_check` / `unicode_exemptions`.
+- Multilingual corpus at `tests/fixtures/unicode/corpus.json` and `docs/unicode-multilingual.md` with measured FP/TP counts.
+
+### Fixed
+
+- `scanner::tail_overlap` no longer slices through a multi-byte UTF-8 character when a response contains emoji or other non-ASCII text.
+
+### Measured corpus
+
+On 52 fixtures (32 benign, 20 adversarial): v0.4 range check FP 16/32 and TP 20/20; v0.5 contextual any-finding FP 8/32, block FP 0/32, TP 20/20.
+
 ## 0.4.1 — 2026-12-24
 
 Correctness and operator-facing fixes from live v0.4.0 testing. Security defaults stay fail-closed: relative paths remain denied, Linux sandboxing remains on by default, and unanchored audit logs no longer report success.

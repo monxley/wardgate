@@ -401,6 +401,10 @@ impl GatewayPipeline for Gateway {
                     d.cross_call_scan,
                 )
             });
+        let unicode_defaults = self.policy.with_defaults(|d| inspect::UnicodeInspect {
+            mode: d.unicode_check,
+            exemptions: d.unicode_exemptions.clone(),
+        });
         let observe = self.observe_enabled();
         let mut data = bytes;
         let mut redacted = 0;
@@ -446,19 +450,26 @@ impl GatewayPipeline for Gateway {
                 }
             }
         }
-        let (inspected, findings) =
-            inspect::inspect_response(&data, tools_list, max_description, pin.as_deref())?;
+        let (inspected, findings) = inspect::inspect_response_with(
+            &data,
+            tools_list,
+            max_description,
+            pin.as_deref(),
+            &unicode_defaults,
+            &|name| {
+                let (mode, exemptions) = self.policy.unicode_for_tool(name);
+                inspect::UnicodeInspect { mode, exemptions }
+            },
+        )?;
         if !findings.is_empty() {
             let rule = findings[0].rule;
-            let decision = match tools_list {
-                ToolsListMode::Block if !observe => "deny",
-                ToolsListMode::Warn | ToolsListMode::Block | ToolsListMode::Off => {
-                    if observe {
-                        "observe_deny"
-                    } else {
-                        "warn"
-                    }
-                }
+            let block = inspect::findings_block(&findings);
+            let decision = if block && !observe {
+                "deny"
+            } else if observe {
+                "observe_deny"
+            } else {
+                "warn"
             };
             tracing::warn!(
                 rule,
@@ -476,23 +487,28 @@ impl GatewayPipeline for Gateway {
                 latency_us: start.elapsed().as_micros() as u64,
                 client_id,
             });
-            if tools_list == ToolsListMode::Block && !observe {
+            if block && !observe {
                 data = inspected;
             }
         }
         if tools_call != ResponseMode::Off {
-            let (inspected, findings) = inspect::inspect_tool_result(&data, tools_call)?;
+            let unicode = if tool_name.is_empty() {
+                unicode_defaults.clone()
+            } else {
+                let (mode, exemptions) = self.policy.unicode_for_tool(tool_name);
+                inspect::UnicodeInspect { mode, exemptions }
+            };
+            let (inspected, findings) =
+                inspect::inspect_tool_result_with(&data, tools_call, &unicode)?;
             if !findings.is_empty() {
                 let rule = findings[0].rule;
-                let decision = match tools_call {
-                    ResponseMode::Block if !observe => "deny",
-                    ResponseMode::Warn | ResponseMode::Block | ResponseMode::Off => {
-                        if observe {
-                            "observe_deny"
-                        } else {
-                            "warn"
-                        }
-                    }
+                let block = inspect::findings_block(&findings);
+                let decision = if block && !observe {
+                    "deny"
+                } else if observe {
+                    "observe_deny"
+                } else {
+                    "warn"
                 };
                 tracing::warn!(
                     rule,
@@ -514,7 +530,7 @@ impl GatewayPipeline for Gateway {
                     latency_us: start.elapsed().as_micros() as u64,
                     client_id,
                 });
-                if tools_call == ResponseMode::Block && !observe {
+                if block && !observe {
                     data = inspected;
                 }
             }
