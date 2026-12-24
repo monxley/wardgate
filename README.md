@@ -250,7 +250,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Verification & ADRs
 
-Local test suite (`cargo test`): **131/131 passed** (42 unit tests, 78 attack-suite scenarios, 6 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**132** with that feature).
+Local test suite (`cargo test`): **138/138 passed** (43 unit tests, 80 attack-suite scenarios, 10 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**139** with that feature).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)

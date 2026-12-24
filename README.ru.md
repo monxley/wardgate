@@ -250,7 +250,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Проверка и ADR
 
-Локальный набор тестов (`cargo test`): **131/131 passed** (42 unit-теста, 78 сценариев attack-suite, 6 CLI-тестов, 3 интеграционных теста и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**132** с этой фичей).
+Локальный набор тестов (`cargo test`): **138/138 passed** (43 unit-теста, 80 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**139** с этой фичей).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
