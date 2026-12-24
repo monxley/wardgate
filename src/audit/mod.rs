@@ -82,6 +82,7 @@ pub fn verify(
     previous: Option<&Path>,
     pubkey: Option<&Path>,
     root: Option<&str>,
+    allow_unanchored: bool,
 ) -> Result<bool> {
     let key = pubkey
         .map(|p| -> Result<_> {
@@ -91,6 +92,10 @@ pub fn verify(
             Ok(ed25519_dalek::VerifyingKey::from_bytes(&bytes)?)
         })
         .transpose()?;
+    ensure!(
+        current.is_some() || root.is_some() || allow_unanchored,
+        "unanchored audit logs cannot detect entry tampering; pass --checkpoint (and --pubkey) or --root. Use --allow-unanchored only for structural validation of an unsigned log"
+    );
     ensure!(
         key.is_none() || current.is_some() || previous.is_some(),
         "pubkey requires a checkpoint"

@@ -67,6 +67,29 @@ fn relative_path_is_denied_when_constrained() {
         engine.evaluate("fs_read", &json!({"path":"data/ok"})),
         Action::Deny
     );
+    let explained = engine.explain("fs_read", &json!({"path":"repo/README.md"}));
+    assert_eq!(explained.action, Action::Deny);
+    assert!(
+        explained.reason.contains("must be an absolute path")
+            && explained.reason.contains("repo/README.md"),
+        "{}",
+        explained.reason
+    );
+    let relative_allow = PolicyEngine::from_yaml(
+        "version: 1\ntools: [{name: fs_read, action: allow, path_allow: ['repo/**']}]",
+    )
+    .err()
+    .unwrap();
+    assert!(relative_allow
+        .to_string()
+        .contains("must be an absolute path"));
+    let relative_sandbox =
+        PolicyEngine::from_yaml("version: 1\ntools: []\nsandbox: {read_only: ['relative/path']}")
+            .err()
+            .unwrap();
+    assert!(relative_sandbox
+        .to_string()
+        .contains("must be an absolute path"));
 }
 
 #[tokio::test]

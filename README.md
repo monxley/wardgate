@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.4.0-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.4.1-orange.svg)](#benchmarks)
 
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery and optional `tools/call` results, correlates response audit events to the originating tool, supports session taint rules, approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
@@ -127,7 +127,7 @@ Validate before deployment:
 wardgate validate-policy --policy policy.yaml
 ```
 
-See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. Use `--require-sandbox` to fail closed on Linux.
+See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. `path_allow`, `path_deny` and sandbox grants must be absolute paths (or a glob starting with `*`, such as `**/.env`). Relative paths such as `repo/README.md` are rejected. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. On Linux, wrap applies Landlock + seccomp by default when the kernel supports them. Use `--require-sandbox` to fail closed instead of degrading on hosts without those controls.
 
 `tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON pin of tool `name`, `description` and `inputSchema` hashes. v0.2 description-only pins still load. `--quota-state` persists `max_calls` budgets and rate-limit buckets across restarts.
 
@@ -136,7 +136,7 @@ v0.4 adds opt-in response controls. Existing policies that omit them keep `tools
 ```yaml
 defaults:
   tools_call: warn          # inspect tools/call results for bidi/zero-width and override phrases
-  output_drift: warn        # compare result JSON shape to the first observation or output_baseline
+  output_drift: warn        # compare result JSON shape, including JSON objects/arrays serialized in content[].text
   output_baseline: output.baseline.json
   cross_call_scan: true     # detect secrets split across adjacent calls in one session
   session_rules:
@@ -157,7 +157,7 @@ wardgate preflight --path ./candidate-skill --fail-on block
 wardgate wrap --preflight ./candidate-skill --policy policy.yaml -- your-mcp-server
 ```
 
-This execs an installed `skill-gate scan <path> --json`. Wardgate does not bundle Python. A missing binary is an error. Exit `0` PASS, `10` WARN, `20` BLOCK and `2` scan error follow skill-gate 0.2.0.
+This execs an installed `skill-gate scan <path> --json`. Wardgate does not bundle Python. A missing binary is an error. The skill-gate JSON report, including `findings`, is printed on stdout for `wardgate preflight` and on stderr for `wrap --preflight`. Exit `0` PASS, `10` WARN, `20` BLOCK and `2` scan error follow skill-gate 0.2.0. `wrap --preflight` refuses to spawn the child on `BLOCK`.
 
 ## Signed audit
 
@@ -170,7 +170,7 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
   --signing-key keys/wardgate.key --checkpoint audit.checkpoint
 ```
 
-After stopping the writer, verify a consistent log and checkpoint pair with a trusted copy of the public key:
+After stopping the writer, verify a consistent log and checkpoint pair with a trusted copy of the public key. `wardgate verify` requires `--checkpoint` or `--root`; an unanchored log cannot detect rewritten entries. `--allow-unanchored` is structural validation only.
 
 ```sh
 wardgate verify --log audit.jsonl --checkpoint audit.checkpoint --pubkey keys/wardgate.pub

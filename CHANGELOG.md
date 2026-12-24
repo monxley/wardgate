@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1 — 2026-12-24
+
+Correctness and operator-facing fixes from live v0.4.0 testing. Security defaults stay fail-closed: relative paths remain denied, Linux sandboxing remains on by default, and unanchored audit logs no longer report success.
+
+### Fixed
+
+- `wardgate verify` now requires `--checkpoint` or `--root` by default. Unanchored structural checks need `--allow-unanchored` and cannot detect rewritten entries such as `allow` → `deny`.
+- Relative `path_allow` / `path_deny` / sandbox paths and relative tool path arguments keep failing closed, with errors that say the path must be absolute.
+- `--require-sandbox` help, docs and startup logs now state that Landlock + seccomp apply by default on Linux when supported; the flag only fails closed when those controls are unavailable.
+- `wardgate preflight` and `wrap --preflight` print skill-gate JSON findings and preserve exit codes `0` / `10` / `20` / `2`. `BLOCK` still refuses to spawn the child.
+- `output_drift` includes the structural shape of JSON objects or arrays serialized in `content[].text`. Scalar changes stay allowed. New baselines use `schema_version: 2`; version 1 files keep the previous opaque-string shape.
+
 ## 0.4.0 — 2026-12-24
 
 Response integrity, session taint, preflight and quorum release. Existing v0.1–v0.3 policies, pins, checkpoints and witness receipts remain valid. Production checkpoints stay Ed25519 + BLAKE3.

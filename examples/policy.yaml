@@ -8,6 +8,7 @@ defaults:
   burst: 10
   redact_secrets_in_responses: true
 # Include executable and runtime dependencies in read_only when wrapping.
+# Sandbox paths and path_allow/path_deny entries must be absolute (or a glob starting with '*').
 sandbox:
   read_only: [/srv/data]
   read_write: [/tmp/wardgate]

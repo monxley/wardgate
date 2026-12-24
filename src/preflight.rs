@@ -1,6 +1,7 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use serde::Deserialize;
 use std::{
+    fmt,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -39,6 +40,47 @@ pub struct Preflight {
     pub stdout: String,
 }
 
+impl Preflight {
+    pub fn rejected_by(&self, fail_on: FailOn) -> bool {
+        match fail_on {
+            FailOn::Warn => !matches!(self.verdict, Verdict::Pass),
+            FailOn::Block => matches!(self.verdict, Verdict::Block),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ScanError {
+    pub exit_code: i32,
+    pub message: String,
+    pub stdout: Option<String>,
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+impl ScanError {
+    fn new(exit_code: i32, message: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            message: message.into(),
+            stdout: None,
+        }
+    }
+
+    fn with_stdout(mut self, stdout: String) -> Self {
+        if !stdout.is_empty() {
+            self.stdout = Some(stdout);
+        }
+        self
+    }
+}
+
 pub fn resolve_bin(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         ensure!(
@@ -67,16 +109,22 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn scan(bin: &Path, target: &Path, fail_on: FailOn, timeout: Duration) -> Result<Preflight> {
-    ensure!(
-        target.exists(),
-        "preflight path {} does not exist",
-        target.display()
-    );
-    ensure!(
-        timeout > Duration::ZERO,
-        "preflight timeout must be positive"
-    );
+pub fn scan(
+    bin: &Path,
+    target: &Path,
+    fail_on: FailOn,
+    timeout: Duration,
+) -> std::result::Result<Preflight, ScanError> {
+    let _ = fail_on;
+    if !target.exists() {
+        return Err(ScanError::new(
+            2,
+            format!("preflight path {} does not exist", target.display()),
+        ));
+    }
+    if timeout == Duration::ZERO {
+        return Err(ScanError::new(2, "preflight timeout must be positive"));
+    }
     let mut child = Command::new(bin)
         .args(["scan", &target.to_string_lossy(), "--json"])
         .env_clear()
@@ -87,71 +135,87 @@ pub fn scan(bin: &Path, target: &Path, fail_on: FailOn, timeout: Duration) -> Re
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to execute {}", bin.display()))?;
+        .map_err(|e| ScanError::new(2, format!("failed to execute {}: {e}", bin.display())))?;
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                out.read_to_end(&mut stdout)?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_end(&mut stderr);
+                }
+                if stdout.len() > MAX_JSON {
+                    return Err(ScanError::new(2, "skill-gate JSON exceeded size limit"));
+                }
+                let code = status.code().unwrap_or(2);
+                return interpret(code, &stdout, &stderr);
             }
-            if let Some(mut err) = child.stderr.take() {
-                err.read_to_end(&mut stderr)?;
+            Ok(None) => {}
+            Err(e) => {
+                return Err(ScanError::new(2, format!("skill-gate wait failed: {e}")));
             }
-            ensure!(
-                stdout.len() <= MAX_JSON,
-                "skill-gate JSON exceeded size limit"
-            );
-            let code = status.code().unwrap_or(2);
-            return interpret(code, &stdout, &stderr, fail_on);
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("skill-gate scan timed out after {}s", timeout.as_secs());
+            return Err(ScanError::new(
+                2,
+                format!("skill-gate scan timed out after {}s", timeout.as_secs()),
+            ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn interpret(code: i32, stdout: &[u8], stderr: &[u8], fail_on: FailOn) -> Result<Preflight> {
+fn interpret(code: i32, stdout: &[u8], stderr: &[u8]) -> std::result::Result<Preflight, ScanError> {
     let stdout_text = String::from_utf8_lossy(stdout).into_owned();
     if code == 2 {
-        anyhow::bail!(
-            "skill-gate scan error: {}",
-            String::from_utf8_lossy(stderr).trim()
-        );
+        return Err(ScanError::new(
+            2,
+            format!(
+                "skill-gate scan error: {}",
+                String::from_utf8_lossy(stderr).trim()
+            ),
+        )
+        .with_stdout(stdout_text));
     }
-    ensure!(
-        matches!(code, 0 | 10 | 20),
-        "skill-gate returned unexpected exit code {code}"
-    );
-    let report: Report = serde_json::from_slice(stdout).context("skill-gate JSON was invalid")?;
-    ensure!(
-        report.schema == "skill-gate/v1",
-        "unsupported skill-gate schema {}",
-        report.schema
-    );
+    if !matches!(code, 0 | 10 | 20) {
+        return Err(ScanError::new(
+            2,
+            format!("skill-gate returned unexpected exit code {code}"),
+        )
+        .with_stdout(stdout_text));
+    }
+    let report: Report = serde_json::from_slice(stdout).map_err(|e| {
+        ScanError::new(2, format!("skill-gate JSON was invalid: {e}"))
+            .with_stdout(stdout_text.clone())
+    })?;
+    if report.schema != "skill-gate/v1" {
+        return Err(ScanError::new(
+            2,
+            format!("unsupported skill-gate schema {}", report.schema),
+        )
+        .with_stdout(stdout_text));
+    }
     let verdict = match (code, report.verdict.as_str()) {
         (0, "PASS") => Verdict::Pass,
         (10, "WARN") => Verdict::Warn,
         (20, "BLOCK") => Verdict::Block,
-        _ => anyhow::bail!(
-            "skill-gate exit code {code} does not match verdict {}",
-            report.verdict
-        ),
+        _ => {
+            return Err(ScanError::new(
+                2,
+                format!(
+                    "skill-gate exit code {code} does not match verdict {}",
+                    report.verdict
+                ),
+            )
+            .with_stdout(stdout_text));
+        }
     };
-    let failed = match fail_on {
-        FailOn::Warn => !matches!(verdict, Verdict::Pass),
-        FailOn::Block => matches!(verdict, Verdict::Block),
-    };
-    if failed {
-        anyhow::bail!(
-            "skill-gate preflight {:?} (exit {code}); refuse wrap until the skill is reviewed",
-            verdict
-        );
-    }
     Ok(Preflight {
         verdict,
         exit_code: code,
@@ -189,24 +253,33 @@ mod tests {
         );
         let report = scan(&pass, &target, FailOn::Block, Duration::from_secs(2)).unwrap();
         assert_eq!(report.verdict, Verdict::Pass);
+        assert!(!report.rejected_by(FailOn::Block));
 
         let warn_dir = tmp.path().join("warn");
         fs::create_dir(&warn_dir).unwrap();
         let warn = mock(
             &warn_dir,
-            "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"WARN\",\"bundle_sha256\":\"abc\"}'\nexit 10\n",
+            "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"WARN\",\"bundle_sha256\":\"abc\",\"findings\":[{\"rule\":\"warn-rule\"}]}'\nexit 10\n",
         );
-        assert!(scan(&warn, &target, FailOn::Warn, Duration::from_secs(2)).is_err());
+        let warned = scan(&warn, &target, FailOn::Warn, Duration::from_secs(2)).unwrap();
+        assert_eq!(warned.verdict, Verdict::Warn);
+        assert!(warned.rejected_by(FailOn::Warn));
+        assert!(warned.stdout.contains("findings"));
         let allowed = scan(&warn, &target, FailOn::Block, Duration::from_secs(2)).unwrap();
         assert_eq!(allowed.verdict, Verdict::Warn);
+        assert!(!allowed.rejected_by(FailOn::Block));
 
         let block_dir = tmp.path().join("block");
         fs::create_dir(&block_dir).unwrap();
         let block = mock(
             &block_dir,
-            "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"BLOCK\",\"bundle_sha256\":\"abc\"}'\nexit 20\n",
+            "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"BLOCK\",\"bundle_sha256\":\"abc\",\"findings\":[{\"rule\":\"block-rule\"}]}'\nexit 20\n",
         );
-        assert!(scan(&block, &target, FailOn::Block, Duration::from_secs(2)).is_err());
+        let blocked = scan(&block, &target, FailOn::Block, Duration::from_secs(2)).unwrap();
+        assert_eq!(blocked.verdict, Verdict::Block);
+        assert_eq!(blocked.exit_code, 20);
+        assert!(blocked.rejected_by(FailOn::Block));
+        assert!(blocked.stdout.contains("findings"));
     }
 
     #[test]
@@ -215,10 +288,13 @@ mod tests {
         let target = tmp.path().join("skill");
         fs::create_dir(&target).unwrap();
         let slow = mock(tmp.path(), "#!/bin/sh\nsleep 2\nexit 0\n");
-        assert!(scan(&slow, &target, FailOn::Block, Duration::from_millis(50)).is_err());
+        let timeout = scan(&slow, &target, FailOn::Block, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(timeout.exit_code, 2);
         let err_dir = tmp.path().join("err");
         fs::create_dir(&err_dir).unwrap();
         let err = mock(&err_dir, "#!/bin/sh\necho boom >&2\nexit 2\n");
-        assert!(scan(&err, &target, FailOn::Block, Duration::from_secs(2)).is_err());
+        let scan_err = scan(&err, &target, FailOn::Block, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(scan_err.exit_code, 2);
+        assert!(scan_err.message.contains("boom"));
     }
 }

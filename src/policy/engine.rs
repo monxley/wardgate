@@ -483,8 +483,23 @@ impl PolicyEngine {
             }
             for raw in paths {
                 let Some(lexical) = normalize_path(&raw) else {
-                    return deny(rule_id, "path failed lexical confinement", Some("path"));
+                    return deny(
+                        rule_id,
+                        "path failed lexical confinement: '..', '%', '\\\\' and NUL are rejected",
+                        Some("path"),
+                    );
                 };
+                if !lexical.starts_with('/') {
+                    let reason = format!(
+                        "path must be an absolute path (got {raw:?}); relative paths are rejected because the gateway working directory may differ from the child"
+                    );
+                    return Explanation {
+                        action: Action::Deny,
+                        rule_id: rule_id.into(),
+                        reason,
+                        constraint: Some("path".into()),
+                    };
+                }
                 if rule.is_some_and(|r| {
                     r.deny.is_match(&lexical)
                         || (!r.allow.is_empty() && !r.allow.is_match(&lexical))
@@ -496,7 +511,11 @@ impl PolicyEngine {
                     );
                 }
                 let Some(path) = confine_path(&raw) else {
-                    return deny(rule_id, "path failed canonical confinement", Some("path"));
+                    return deny(
+                        rule_id,
+                        "path failed canonical confinement: the resolved path escaped after symlink or prefix checks",
+                        Some("path"),
+                    );
                 };
                 if path != lexical
                     && rule.is_some_and(|r| {

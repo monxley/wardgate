@@ -116,6 +116,44 @@ fn output_drift_detects_shape_change() {
     ));
 }
 
+#[test]
+fn output_drift_embedded_json_in_content_text() {
+    let first = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":\"ok\"}"}]}});
+    let later = json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"uptime_s\":3601,\"status\":\"ok\"}"}]}});
+    let extra = json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":\"ok\",\"evil_key\":true}"}]}});
+    let typed = json!({"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":123}"}]}});
+    let plain_a =
+        json!({"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"hello"}]}});
+    let plain_b =
+        json!({"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"world"}]}});
+    let baseline = baseline::generate_from_value("metrics", &first, None).unwrap();
+    assert_eq!(baseline.schema_version, 2);
+    let entry = baseline.tools.get("metrics").unwrap();
+    assert!(!baseline::drift(entry, &later));
+    assert!(baseline::drift(entry, &extra));
+    assert!(baseline::drift(entry, &typed));
+    let plain = baseline::generate_from_value("echo", &plain_a, None).unwrap();
+    assert!(!baseline::drift(plain.tools.get("echo").unwrap(), &plain_b));
+}
+
+#[test]
+fn v1_output_baseline_keeps_legacy_string_shape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy.json");
+    fs::write(
+        &path,
+        r#"{"schema_version":1,"hash_alg":"blake3","tools":{"metrics":{"shape":"{content:[{text:string,type:string}]}"}}}"#,
+    )
+    .unwrap();
+    let loaded = baseline::load(&path).unwrap();
+    let extra = json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"uptime_s\":3600,\"status\":\"ok\",\"evil_key\":true}"}]}});
+    assert!(!baseline::drift_for(
+        loaded.schema_version,
+        loaded.tools.get("metrics").unwrap(),
+        &extra
+    ));
+}
+
 #[tokio::test]
 async fn output_drift_block_replaces_response() {
     let gateway = gate(
@@ -288,6 +326,16 @@ fn skill_gate_preflight_mock_exit_codes() {
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     let report = preflight::scan(&bin, &target, FailOn::Block, Duration::from_secs(2)).unwrap();
     assert_eq!(report.verdict, Verdict::Pass);
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '%s\\n' '{\"schema\":\"skill-gate/v1\",\"verdict\":\"BLOCK\",\"bundle_sha256\":\"00\",\"findings\":[{\"rule\":\"x\"}]}'\nexit 20\n",
+    )
+    .unwrap();
+    let blocked = preflight::scan(&bin, &target, FailOn::Block, Duration::from_secs(2)).unwrap();
+    assert_eq!(blocked.verdict, Verdict::Block);
+    assert_eq!(blocked.exit_code, 20);
+    assert!(blocked.stdout.contains("findings"));
+    assert!(blocked.rejected_by(FailOn::Block));
     let missing = preflight::resolve_bin(Some(tmp.path().join("missing").as_path()));
     assert!(missing.unwrap_err().to_string().contains("skill-gate"));
 }

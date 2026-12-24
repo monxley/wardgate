@@ -34,6 +34,27 @@ fn sensitive(name: &str) -> bool {
             "DATABASE_URL" | "CONNECTION_STRING" | "PRIVATE_KEY"
         )
 }
+pub fn landlock_abi() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+        const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+        let abi = unsafe {
+            libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<libc::c_void>(),
+                0,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        (abi >= 0).then_some(abi)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub fn seccomp_available() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -52,7 +73,7 @@ pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow:
     {
         let _ = config;
         anyhow::ensure!(!required, "sandbox requires Linux");
-        tracing::warn!("Linux sandbox unavailable");
+        tracing::warn!("sandbox unavailable: Linux Landlock/seccomp is not supported on this host");
     }
     #[cfg(target_os = "linux")]
     {
@@ -78,6 +99,20 @@ pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow:
                 None
             }
         };
+        match (rules.is_some(), filter.is_some(), landlock_abi()) {
+            (true, true, Some(abi)) => {
+                tracing::info!("sandbox active (landlock abi={abi}, seccomp=on)");
+            }
+            (landlock, seccomp, abi) => {
+                tracing::warn!(
+                    "sandbox degraded (landlock={}, seccomp={}, abi={})",
+                    if landlock { "on" } else { "off" },
+                    if seccomp { "on" } else { "off" },
+                    abi.map(|v| v.to_string())
+                        .unwrap_or_else(|| "unavailable".into())
+                );
+            }
+        }
         // SAFETY: all compilation and allocation happens before fork. The child
         // only makes syscalls with descriptors and buffers owned by this closure.
         unsafe {

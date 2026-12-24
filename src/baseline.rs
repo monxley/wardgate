@@ -1,4 +1,4 @@
-use crate::session::json_shape;
+use crate::session::{json_shape, json_shape_legacy};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub struct BaselineEntry {
 impl OutputBaseline {
     pub fn new() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             hash_alg: "blake3".into(),
             tools: BTreeMap::new(),
         }
@@ -32,14 +32,14 @@ impl OutputBaseline {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.schema_version == 1 && self.hash_alg == "blake3",
+            matches!(self.schema_version, 1 | 2) && self.hash_alg == "blake3",
             "unsupported output baseline"
         );
         ensure!(self.tools.len() <= 4096, "too many baseline tools");
         for (name, entry) in &self.tools {
             ensure!(!name.trim().is_empty() && name.len() <= 256, "invalid tool");
             ensure!(
-                !entry.shape.is_empty() && entry.shape.len() <= 2048,
+                !entry.shape.is_empty() && entry.shape.len() <= 4096,
                 "invalid baseline shape"
             );
             if let Some(digest) = &entry.digest {
@@ -104,9 +104,18 @@ pub fn generate_from_value(
 }
 
 pub fn drift(expected: &BaselineEntry, response: &Value) -> bool {
+    drift_for(2, expected, response)
+}
+
+pub fn drift_for(schema_version: u8, expected: &BaselineEntry, response: &Value) -> bool {
     let result = response
         .get("result")
         .cloned()
         .unwrap_or_else(|| response.clone());
-    json_shape(&result) != expected.shape
+    let shape = if schema_version == 1 {
+        json_shape_legacy(&result)
+    } else {
+        json_shape(&result)
+    };
+    shape != expected.shape
 }
