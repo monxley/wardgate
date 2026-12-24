@@ -6,6 +6,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/badge/version-0.4.1-orange.svg)](#benchmarks)
 
+**English** · [Русский](README.ru.md)
+
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery and optional `tools/call` results, correlates response audit events to the originating tool, supports session taint rules, approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
 ```mermaid
@@ -57,23 +59,21 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 `--auth-tokens-file` maps hashed or plaintext tokens to a `client_id` for multi-client HTTP deployments. Raw tokens are never logged. Reload a running gateway with `SIGHUP` after editing the policy file; an invalid file leaves the previous policy in place.
 
-## Live Demo (v0.4.0)
+## Live Demo (v0.4.1)
 
-Captured from the published `v0.4.0` release binary (`wardgate-linux-x86_64`) against a local `stdio` MCP test server. Secrets in the transcripts are synthetic; `AKIAIOSFODNN7EXAMPLE` is the official AWS documentation example key.
+Captured from the published `v0.4.1` release binary (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) against a local `stdio` MCP test server and real `skill-gate` 0.2.0. Secrets in the transcripts are synthetic; `AKIAIOSFODNN7EXAMPLE` is the official AWS documentation example key.
 
-![Release checksums, skill-gate preflight, output baseline, and drift deny](docs/assets/v0.4-01-preflight-and-drift.png)
+![Release checksums, skill-gate preflight findings, schema_version 2 baseline, and output_drift deny](docs/assets/v0.4.1-01-preflight-and-drift.png)
 
-Checksum verification, `preflight` PASS/BLOCK, baseline generate, and `output_drift` deny on the third `query_status` call.
+Checksum verification, `wardgate --version` (`0.4.1`), `preflight` PASS (exit `0`) and BLOCK (exit `20`) with full JSON `findings` such as `SG-INJ-001`, a `schema_version: 2` baseline, and `output_drift` inspecting JSON inside `content[].text`: scalar `uptime_s: 3601` is allowed; extra key `evil_key` and a type change are denied with `-32001`.
 
-![Wrap session showing tools/call inspection, redaction, session taint, and cross-call secret deny](docs/assets/v0.4-02-runtime-blocks.png)
+![Default sandbox startup, absolute-path errors, and runtime blocks](docs/assets/v0.4.1-02-runtime-blocks.png)
 
-`tools/call` Unicode inspection, response redaction, session taint after `fs_read`, and a secret split across two `note_append` calls.
+Default-on Linux sandbox startup (`sandbox active (landlock abi=6, seccomp=on)` without `--require-sandbox`), relative-path rejection with `must be an absolute path`, `tools/call` Unicode inspection (`tools_call_unicode`), response redaction (`[REDACTED:AWS]`, `[REDACTED:GITHUB]`) correlated to `"tool_name":"fs_read"`, session taint (`no-exfil-after-secret`), and a secret split across two `note_append` calls (`cross_call_secret`).
 
-![Signed Merkle audit response events, summary, and verify](docs/assets/v0.4-03-audit-verify.png)
+![Unanchored verify refusal, checkpoint mismatch, successful verify, and audit summary](docs/assets/v0.4.1-03-audit-verify.png)
 
-Response audit events from a 13-entry log, `audit summary`, successful `verify`, and tamper detection against a rewritten log.
-
-Note on `verify`: `--checkpoint` is required for tamper detection against a rewritten log. `output_drift` hashes JSON structure rather than free-text `content[].text`.
+Response audit events with originating `tool_name`, unanchored `wardgate verify --log tampered.jsonl` refusing the tamper check (exit `2`), `checkpoint mismatch` against a rewritten log (exit `2`), successful `verify` (`tree_size=... root=...`, exit `0`), and `wardgate audit summary`.
 
 ## Policy DX
 
@@ -250,7 +250,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Verification & ADRs
 
-Local test suite (`cargo test`): **131/131 passed** (42 unit tests, 78 attack-suite scenarios, 6 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**132** with that feature).
+Local test suite (`cargo test`): **138/138 passed** (43 unit tests, 80 attack-suite scenarios, 10 CLI tests, 3 integration tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` adds the preview signer test (**139** with that feature).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
