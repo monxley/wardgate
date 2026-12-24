@@ -1,0 +1,277 @@
+# Wardgate
+
+**Однобинарный шлюз безопасности на Rust и rootless Linux-песочница для AI-агентов и MCP-серверов.**
+
+[![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/version-0.4.1-orange.svg)](#бенчмарки)
+
+[English](README.md) · **Русский**
+
+Wardgate прозрачно стоит между MCP-клиентами и локальными (`stdio`) или удалёнными (`Streamable HTTP / SSE`) MCP-серверами. Он применяет детерминированную YAML-политику к `tools/call` и `resources/read`, может изолировать локальные дочерние серверы через Linux `Landlock` + `seccomp-bpf`, блокирует или редактирует утечки секретов и каналы эксфильтрации, проверяет discovery `tools/list` и опционально результаты `tools/call`, связывает аудит ответов с исходным инструментом, поддерживает правила session taint, шлюзы подтверждения и поэтапный rollout в режиме observe, а каждое решение записывает в криптографически проверяемый **журнал аудита RFC 6962 BLAKE3 Merkle** с **подписанными checkpoint Ed25519** и опциональными доказательствами включения.
+
+```mermaid
+flowchart TD
+    A["MCP-клиент / AI-агент"] -->|"stdio JSON-RPC или Streamable HTTP / SSE"| B["wardgate wrap / run"]
+    B --> C["Сканер утечек и эксфильтрации до вызова"]
+    C --> D["Движок политики и квоты (YAML)"]
+    D -->|"deny"| G["Audit WAL (RFC 6962 BLAKE3 Merkle)"]
+    D -->|"require_approval"| E["Шлюз подтверждения"]
+    E --> G
+    D -->|"allow"| F["MCP-сервер (дочерний процесс Landlock/seccomp или HTTP upstream)"]
+    F --> H["Редакция JSON / SSE, проверка tools/list и tools/call"]
+    H --> G
+    H --> A
+    G --> I["Подписанный checkpoint Ed25519 (C2SP tlog-checkpoint)"]
+```
+
+## Быстрый старт
+
+Установка из этого checkout:
+
+```sh
+cargo install --locked --path .
+```
+
+Создайте стартовую политику и прогоните её в режиме наблюдения до включения enforcement:
+
+```sh
+wardgate init --preset cursor
+wardgate wrap --observe --policy policy.yaml -- your-mcp-server
+wardgate wrap --policy policy.yaml -- your-mcp-server
+```
+
+Пресеты: `cursor`, `claude-desktop`, `filesystem`, `github`. `init` отказывается перезаписывать существующий `policy.yaml`, пока не передан `--force`.
+
+Примеры запускайте из корня репозитория. Ответ stdio-заглушки содержит `hello [REDACTED:AWS]`:
+
+```sh
+echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}' \
+  | wardgate wrap --policy examples/echo.yaml -- /bin/sh -c "$(cat tests/integration/mock.sh)"
+```
+
+Для Streamable HTTP и SSE направьте прокси на уже запущенный upstream и подключите клиент к `http://127.0.0.1:8787/mcp`. Опциональный bearer-токен читается из окружения или файла и никогда не пишется в лог:
+
+```sh
+wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
+  --auth-token-env WARDGATE_TOKEN
+```
+
+`--auth-tokens-file` сопоставляет хешированные или открытые токены с `client_id` для HTTP-развёртываний с несколькими клиентами. Сырые токены не логируются. Работающий шлюз перечитывает политику по `SIGHUP`; невалидный файл оставляет предыдущую политику без изменений.
+
+## Живая демонстрация (v0.4.1)
+
+Снято с опубликованного релизного бинарника `v0.4.1` (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) против локального тестового MCP-сервера `stdio` и настоящего `skill-gate` 0.2.0. Секреты в транскриптах синтетические; `AKIAIOSFODNN7EXAMPLE` — официальный пример ключа из документации AWS.
+
+![Контрольные суммы релиза, findings skill-gate, baseline schema_version 2 и отказ output_drift](docs/assets/v0.4.1-01-preflight-and-drift.png)
+
+Проверка контрольных сумм, `wardgate --version` (`0.4.1`), `preflight` PASS (код выхода `0`) и BLOCK (код выхода `20`) с полным JSON `findings`, включая `SG-INJ-001`, baseline `schema_version: 2` и `output_drift`, который разбирает JSON внутри `content[].text`: скалярное изменение `uptime_s: 3601` разрешено, лишний ключ `evil_key` и смена типа отклоняются с `-32001`.
+
+![Старт песочницы по умолчанию, ошибки абсолютных путей и runtime-блокировки](docs/assets/v0.4.1-02-runtime-blocks.png)
+
+Старт Linux-песочницы по умолчанию (`sandbox active (landlock abi=6, seccomp=on)` без `--require-sandbox`), отказ относительным путям с сообщением `must be an absolute path`, Unicode-проверка `tools/call` (`tools_call_unicode`), редакция ответа (`[REDACTED:AWS]`, `[REDACTED:GITHUB]`) с привязкой к `"tool_name":"fs_read"`, session taint (`no-exfil-after-secret`) и секрет, разрезанный между двумя вызовами `note_append` (`cross_call_secret`).
+
+![Отказ unanchored verify, checkpoint mismatch, успешный verify и audit summary](docs/assets/v0.4.1-03-audit-verify.png)
+
+События аудита ответов с исходным `tool_name`, отказ `wardgate verify --log tampered.jsonl` без якоря (код выхода `2`), `checkpoint mismatch` на переписанном журнале (код выхода `2`), успешный `verify` (`tree_size=... root=...`, код выхода `0`) и `wardgate audit summary`.
+
+## Удобство работы с политикой
+
+```sh
+wardgate policy test --policy policy.yaml --cases cases.json
+wardgate policy explain --policy policy.yaml --tool fs_read --args '{"path":"/srv/data/ok"}'
+wardgate policy diff --old policy.yaml --new policy.next.yaml
+wardgate pin generate --from tools-list.json --out tools.pin.json
+wardgate baseline generate --tool echo --from response.json --out output.baseline.json
+wardgate preflight --path ./candidate-skill --fail-on block
+wardgate doctor --policy policy.yaml --key keys/wardgate.key
+```
+
+## Демонстрация перехвата атак
+
+Эти транскрипты получены с релизного бинарника, собранного в этой ревизии.
+
+Запрещённый `shell_exec` при политике echo с default-deny:
+
+```text
+$ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id"}}}' \
+    | wardgate wrap --policy examples/echo.yaml -- /bin/cat
+{"error":{"code":-32001,"message":"Denied by wardgate"},"id":1,"jsonrpc":"2.0"}
+```
+
+Разрешённый echo, в ответе которого есть AWS-ключ, редактируется:
+
+```text
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"hello [REDACTED:AWS]","type":"text"}]}}
+```
+
+Секрет в аргументах блокируется до того, как его увидит дочерний процесс:
+
+```text
+$ echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"AKIAABCDEFGHIJKLMNOP"}}}' \
+    | wardgate wrap --policy examples/echo.yaml -- /bin/cat
+{"error":{"code":-32001,"message":"Denied by wardgate"},"id":4,"jsonrpc":"2.0"}
+```
+
+`--observe` пропускает тот же запрещённый вызов и пишет `observe_deny` в журнал аудита:
+
+```text
+{"id":5,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"shell_exec"}}
+```
+
+```json
+{"decision":"observe_deny","direction":"request","rule_id":"default","tool_name":"shell_exec"}
+```
+
+## Политика
+
+Начните с такого `policy.yaml`. Побеждает первый совпавший glob инструмента. Невыполненное ограничение запрещает вызов. Лимит полезной нагрузки считает сериализованные аргументы.
+
+```yaml
+version: 1
+defaults:
+  action: deny
+  max_calls: 100
+  max_payload_bytes: 4096
+  redact_secrets_in_responses: true
+  tools_list: warn
+tools:
+  - {name: echo, action: allow}
+```
+
+Проверьте политику до развёртывания:
+
+```sh
+wardgate validate-policy --policy policy.yaml
+```
+
+Ограничения путей, allowlist доменов, rate limit и правила подтверждения смотрите в [examples/policy.yaml](examples/policy.yaml). `path_allow`, `path_deny` и sandbox-гранты должны быть абсолютными путями (или glob, начинающимся с `*`, например `**/.env`). Относительные пути вроде `repo/README.md` отклоняются. Опциональные `defaults.secret_patterns` и `defaults.secret_allowlist` добавляют пользовательские regex сканера с лимитами длины и размера компиляции. Для реального дочернего процесса замените mock-команду его исполняемым файлом и аргументами и явно включите runtime-зависимости в sandbox-гранты. На Linux wrap по умолчанию применяет Landlock + seccomp, если ядро их поддерживает. `--require-sandbox` нужен, чтобы завершаться с ошибкой, а не деградировать на хостах без этих механизмов.
+
+`tools_list` принимает `off`, `warn` (по умолчанию) или `block`. Опциональный `tools_list_pin` указывает на JSON-пин хешей `name`, `description` и `inputSchema`. Пины v0.2 только с description по-прежнему загружаются. `--quota-state` сохраняет бюджеты `max_calls` и корзины rate-limit между перезапусками.
+
+v0.4 добавляет опциональный контроль ответов. Политики, где эти поля опущены, сохраняют `tools_call: off` и `output_drift: off`:
+
+```yaml
+defaults:
+  tools_call: warn          # проверять результаты tools/call на bidi/zero-width и фразы переопределения
+  output_drift: warn        # сравнивать JSON-форму результата, включая объекты/массивы, сериализованные в content[].text
+  output_baseline: output.baseline.json
+  cross_call_scan: true     # ловить секреты, разрезанные между соседними вызовами одной сессии
+  session_rules:
+    - name: no-exfil-after-secret
+      after_tools: ["fs_read*"]
+      after_paths: ["**/.env", "**/.ssh/**"]
+      after_secret: true
+      then_tools: ["http_fetch", "*send*"]
+      action: deny
+```
+
+`--observe` записывает потенциальные блокировки `tools_call` или drift как `observe_deny` и всё равно пересылает исходный ответ. Session taint живёт в памяти: закрытие сессии его сбрасывает, `SIGHUP` сохраняет, `--quota-state` его не пишет.
+
+Опциональный статический preflight до wrap или rollout:
+
+```sh
+wardgate preflight --path ./candidate-skill --fail-on block
+wardgate wrap --preflight ./candidate-skill --policy policy.yaml -- your-mcp-server
+```
+
+Команда запускает установленный `skill-gate scan <path> --json`. Wardgate не бандлит Python. Отсутствие бинарника — ошибка. JSON-отчёт skill-gate, включая `findings`, печатается в stdout для `wardgate preflight` и в stderr для `wrap --preflight`. Коды выхода `0` PASS, `10` WARN, `20` BLOCK и `2` ошибка сканирования соответствуют skill-gate 0.2.0. `wrap --preflight` не запускает дочерний процесс при `BLOCK`.
+
+## Подписанный аудит
+
+Сгенерируйте ключи один раз на развёртывание. Держите закрытые ключи с режимом `0600` вне sandbox-грантов дочернего процесса. Эти флаги работают с обоими транспортами:
+
+```sh
+wardgate keygen --out-dir keys --origin gateway.example
+wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
+  --audit-log audit.jsonl --deployment-key keys/deployment.key \
+  --signing-key keys/wardgate.key --checkpoint audit.checkpoint
+```
+
+После остановки писателя проверьте согласованную пару журнала и checkpoint доверенной копией открытого ключа. `wardgate verify` требует `--checkpoint` или `--root`; журнал без якоря не обнаруживает переписанные записи. `--allow-unanchored` выполняет только структурную проверку.
+
+```sh
+wardgate verify --log audit.jsonl --checkpoint audit.checkpoint --pubkey keys/wardgate.pub
+wardgate proof --log audit.jsonl --index 0 --out inclusion.json
+wardgate verify-proof --proof inclusion.json
+wardgate proof --log audit.jsonl --old-size 1 --out consistency.json
+wardgate verify-proof --proof consistency.json
+```
+
+```sh
+wardgate witness-server --pubkey keys/wardgate.pub --signing-key witness.key --state witness.state
+wardgate verify-witness --receipt receipt.json --pubkey keys/wardgate.pub --min-witnesses 1
+wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
+  --otel-endpoint http://127.0.0.1:4318/v1/logs
+wardgate audit summary --log audit.jsonl
+wardgate audit export --log audit.jsonl --format sarif
+```
+
+Добавьте `--prev-checkpoint trusted.checkpoint`, чтобы проверить ранее сохранённый префикс, или `--root HEX`, чтобы зафиксировать корень.
+- Код выхода `0`: все переданные проверки прошли.
+- Код выхода `2`: проверка не удалась (подмена, откат или неверная подпись).
+- Код выхода `3`: обрезанный хвост после валидного префикса.
+
+`--checkpoint-sink` сохраняет checkpoint независимо. Повторяйте `--witness URL`, чтобы публиковать на несколько endpoint, и задайте `--min-witnesses` для кворума различных квитанций. `wardgate verify-witness` отвергает дубликаты идентичностей witness. Не используйте stdout-sink вместе с `stdio`-клиентами.
+
+### Ключевые криптографические решения
+
+- Чистое Merkle-дерево **RFC 6962 §2.1** (без цепочки `prev_root` в листьях и без дублирования нечётного узла — закрывает CVE-2012-2459), плюс доказательства включения и согласованности.
+- Доменно-разделённый `BLAKE3::derive_key` (`empty` / `leaf` / `node`) и каноническая сериализация **RFC 8785 (JCS)**.
+- `args_hash = hex(blake3::keyed_hash(&deployment_key, jcs(args)))`, чтобы нельзя было восстановить короткие пути или аргументы словарём.
+- Формат **Ed25519** C2SP `tlog-checkpoint` с обработкой ключей `0600`, `zeroize::Zeroizing` и монотонной проверкой `tree_size`.
+- Детерминированный сканер секретов (`aho-corasick` + `RegexSet`); энтропия Шеннона используется только как вторичный фильтр с порогами длины и контекста. Percent-, hex- и выбранные base64-полезные нагрузки декодируются до сопоставления.
+
+## Бенчмарки
+
+Локальные измерения release-сборки на Linux x86-64, Rust 1.100.1. Criterion использовал 30 выборок, разогрев 1 с и измерение 2 с на бенчмарк. CPU хоста — облачный runner этой ревизии, а не базовая машина v0.1 Ryzen 5 3600.
+
+| Бенчмарк | v0.3.0 | Эта ревизия |
+| --- | ---: | ---: |
+| `policy_eval_allow` | 2.404 µs | 2.402 µs |
+| `policy_eval_deny` | 410 ns | 422 ns |
+| `scanner_pre_call_clean` | 873 ns | 935 ns |
+| `scanner_post_response_redact` | 2.380 µs | 2.532 µs |
+| `audit_append_batched` | 4.406 µs | 4.882 µs |
+| `full_pipeline_tools_call` | **20.097 µs** | **24.676 µs** |
+
+Отдельный прогон измерил **p50 21.980 µs и p99 33.141 µs** методом ближайших рангов по 10 000 последовательных вызовов после 100 разогревов. Конвейер разбирает разрешённое чтение файла, сканирует и авторизует его, редактирует синтетический AWS-ключ из ответа и дописывает две пакетные записи аудита. Транспорт, выполнение upstream, подтверждение и подпись checkpoint исключены.
+
+Политики v0.4 по умолчанию оставляют `tools_call` и `output_drift` выключенными. Дополнительная стоимость полного конвейера — корреляция `tool_name` в ответах плюс включённое по умолчанию 64-байтовое cross-call сканирование. Доминирует по-прежнему append аудита.
+
+```sh
+cargo bench --bench proxy_overhead -- --warm-up-time 1 --measurement-time 2 --sample-size 30
+WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
+```
+
+## Релизные бинарники
+
+`.github/workflows/release.yml` собирает Linux-бинарники `x86_64`, `aarch64` и статический `x86_64-unknown-linux-musl` плюс `SHA256SUMS` при пуше тега `v*` и прикладывает их к GitHub Release. Это изменение не создаёт теги и не публикует релиз.
+
+## Проверка и ADR
+
+Локальный набор тестов (`cargo test`): **131/131 passed** (42 unit-теста, 78 сценариев attack-suite, 6 CLI-тестов, 3 интеграционных теста и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**132** с этой фичей).
+
+Architecture Decision Records:
+- [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
+- [ADR 002 — Linux Landlock & seccomp sandbox](docs/adr/002-linux-landlock-seccomp.md)
+- [ADR 003 — Merkle audit log & Ciphra bridge](docs/adr/003-merkle-audit-log.md)
+- [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
+- [ADR 005 — v0.4 response integrity, taint and preflight](docs/adr/005-v0.4-response-integrity-taint-preflight.md)
+
+## Безопасность и связка с Ciphra
+
+Держите шлюз единственным путём к серверу. Защитите HTTP-доступ и храните независимые checkpoint. Одного локального журнала недостаточно при полной компрометации хоста или ключа подписи. Границы угроз и порядок раскрытия уязвимостей — в [SECURITY.md](SECURITY.md).
+
+[ADR 003](docs/adr/003-merkle-audit-log.md) фиксирует CLI доказательств v0.2, опциональные witness-квитанции и границу Ciphra / ML-DSA-65. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) фиксирует reload политики, идентичность нескольких клиентов, пины схемы и собственный witness-сервер. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) фиксирует корреляцию ответов, output drift, session taint, preflight skill-gate и кворум witness. Продакшен-checkpoint остаются Ed25519. `wardgate ciphra-bridge` выпускает запись перехода; постквантовую подпись он не выполняет. Опциональный `--admin-listen` отдаёт `/healthz`, `/readyz` и `/metrics` отдельно от proxy-слушателя.
+
+## Связанные проекты
+
+Часть открытой работы по безопасности и системной инженерии на [github.com/monxley](https://github.com/monxley):
+- **[Ciphra](https://github.com/monxley/Ciphra)** — постквантовая зашифрованная база данных на Rust (`RND`/`DET`/`OPE`, `ML-KEM`/`ML-DSA`/`SLH-DSA`, Merkle-аудит поверх RocksDB).
+- **[Shoal](https://github.com/monxley/shoal)** — постквантовый анонимный мессенджер (`PQXDH`, `ML-KEM-768`, Double Ratchet, stealth-адресация, onion/Loopix-маршрутизация).
+- **[skill-gate](https://github.com/monxley/skill-gate)** — статический preflight-сканер сторонних agent skills. Wardgate может вызвать его до wrap; runtime-зависимостью он не является.
+
+## Лицензия
+
+Распространяется по лицензии [Apache License 2.0](LICENSE).
