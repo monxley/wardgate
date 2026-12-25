@@ -345,6 +345,148 @@ Architecture Decision Records:
 - **[skill-gate](https://github.com/monxley/skill-gate)** — статический preflight-сканер сторонних agent skills. Wardgate может вызвать его до wrap; runtime-зависимостью он не является.
 - **[wardmem](https://github.com/monxley/wardmem)** — локальный MCP-сервер общей памяти для AI-агентов с упором на безопасность.
 
+## Реальные примеры использования
+
+Транскрипты ниже сняты с этой ревизии на локальных тестовых процессах. Хеши, подписи и метки времени при каждом запуске другие. Ключи лежат в файлах, которые создаёт `wardgate keygen`; настоящих учётных данных здесь нет.
+
+### 1. Обернуть MCP-сервер счётчиком энтропии исходящих данных
+
+`policy.yaml`:
+
+```yaml
+version: 1
+defaults:
+  action: deny
+  egress_meter: true
+  max_entropy_bits: 5.5
+  max_egress_bytes_per_min: 1048576
+tools:
+  - {name: echo, action: allow}
+```
+
+Отправьте один обычный вызов и один вызов, в аргументе которого лежит высокоэнтропийный блок. `/bin/cat` заменяет stdio MCP-сервер и возвращает разрешённые запросы обратно:
+
+```sh
+wardgate keygen --out-dir .
+wardgate validate-policy --policy policy.yaml
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello from the agent"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"text":"kQ8vZ2mX9pL4rT7wY1bN6cF3hJ5sD0aG8eU2iO4qW7xR9tK1mP3zV6nB8yC5jH0"}}}' \
+  | wardgate wrap --policy policy.yaml --audit-log audit.jsonl \
+      --signing-key wardgate.key --deployment-key deployment.key \
+      --checkpoint checkpoint --receipt-dir receipts -- /bin/cat
+```
+
+Ответ клиенту в stdout (разрешённый echo возвращается, блок отклоняется):
+
+```text
+{"error":{"code":-32001,"message":"Denied by wardgate"},"id":2,"jsonrpc":"2.0"}
+{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"text":"hello from the agent"},"name":"echo"}}
+```
+
+Диагностика в stderr и две записи аудита (аргументы хранятся только как `args_hash`):
+
+```text
+INFO wardgate::sandbox: sandbox active (landlock abi=6, seccomp=on, netns=isolated)
+WARN wardgate::transport: rule=egress_entropy entropy_bits=5.566 payload_bytes=67 window_bytes=91 max_entropy_bits=Some(5.5) max_egress_bytes_per_min=Some(1048576)
+```
+
+```text
+seq 1  echo  allow       rule_id=echo
+seq 2  echo  quarantine  rule_id=egress_entropy
+```
+
+`--receipt-dir receipts` записал `receipts/00000000000000000001.receipt.json` и `receipts/00000000000000000002.receipt.json`.
+
+### 2. Выпустить и проверить квитанцию, привязанную к политике
+
+Квитанция для записи с карантином:
+
+```json
+{
+  "schema_version": 1,
+  "hash_alg": "blake3",
+  "sig_alg": "ed25519",
+  "leaf_index": 1,
+  "tree_size": 2,
+  "leaf_hash": "4442c94ce00e585a7e03b7e4d0071ee21cedb1284fc51cf93272177f2d24fb46",
+  "root": "77b363c710fc525d63a9542b87d49316373c8cfa4865d3bb24bd0338067f4f4f",
+  "inclusion_proof": [
+    "8a5eafdaa08d5546d20938de43fa0c0cabe8288c8c31ef2295fd9523f234ee04"
+  ],
+  "policy_hash": "4092f0fded3f389df26c50c25602a10d3cdb7275a9508c4b8567ea5522b1f3cd",
+  "decision": "quarantine",
+  "timestamp_ns": 1798226443473006533,
+  "signature": "176e0386d833b5e8…"
+}
+```
+
+Проверьте её офлайн по политике и подписанному checkpoint, затем возьмите политику, которая отличается от той, что вынесла решение:
+
+```sh
+wardgate verify-receipt --receipt receipts/00000000000000000002.receipt.json \
+  --policy policy.yaml --pubkey wardgate.pub --checkpoint checkpoint
+# receipt valid leaf_index=1 tree_size=2 policy_hash=4092f0fded3f389df26c50c25602a10d3cdb7275a9508c4b8567ea5522b1f3cd
+
+# Выпустить квитанцию для уже записанного листа задним числом:
+wardgate receipt --log audit.jsonl --index 1 --policy policy.yaml \
+  --signing-key wardgate.key --out leaf1.receipt.json
+
+sed 's/"echo"/"echo2"/' policy.yaml > other.yaml
+wardgate verify-receipt --receipt leaf1.receipt.json --policy other.yaml --pubkey wardgate.pub
+# receipt verification failed: …   (код выхода 2)
+```
+
+Квитанция из `--receipt-dir` фиксирует дерево в момент добавления своего листа, поэтому более ранняя квитанция (`tree_size: 1`) не совпадает с корнем итогового checkpoint. Такие квитанции проверяйте без `--checkpoint` или перевыпускайте командой `wardgate receipt` по завершённому журналу.
+
+### 3. Пропускать только возможности из skill lock
+
+`skill.lock.json` у Wardgate — собственный манифест: `schema_version`, `hash_alg: "blake3"`, `skill`, `capabilities` и `canonical_hash` = BLAKE3 от JCS-канонического тела. В `capabilities` перечислены имена инструментов, которые разрешено вызывать у обёрнутого сервера.
+
+```json
+{
+  "schema_version": 1,
+  "hash_alg": "blake3",
+  "skill": "echo-skill",
+  "capabilities": ["echo"],
+  "canonical_hash": "d1f6b7f0c097af7eb1e9e7ef43133ee9de13f9752f15e8204f7906d7b3f2529a"
+}
+```
+
+```yaml
+version: 1
+defaults:
+  action: deny
+  require_skill_lock: true
+  skill_lock: skill.lock.json
+tools:
+  - {name: echo, action: allow}
+  - {name: shell_exec, action: allow}
+```
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec","arguments":{"command":"id"}}}' \
+  | wardgate wrap --policy lock-policy.yaml --audit-log lock-audit.jsonl -- /bin/cat
+```
+
+```text
+{"error":{"code":-32001,"message":"Denied by wardgate"},"id":2,"jsonrpc":"2.0"}
+{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"text":"hi"},"name":"echo"}}
+```
+
+Политика разрешает `shell_exec`, но его нет в `capabilities`, поэтому в аудите записано `deny` с `rule_id: skill_lock`. Если изменить манифест и не пересчитать `canonical_hash`, запуск отклоняется:
+
+```text
+Error: invalid policy lock-policy.yaml
+
+Caused by:
+    0: skill lock skill.lock.json failed verification
+    1: skill lock canonical hash mismatch
+```
+
+
 ## Лицензия
 
 Распространяется по лицензии [Apache License 2.0](LICENSE).
