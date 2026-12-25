@@ -172,6 +172,46 @@ defaults:
 
 v0.5 проверяет Unicode с учётом соседних символов: персидский ZWNJ, индийский ZWJ, emoji-последовательности и обычные многоязычные буквы больше не шумят, а Trojan Source и joiners рядом с ASCII по-прежнему срабатывают. Мягкие переносы, ведущий BOM, RTL-метки и сбалансированные RTL-изоляты дают `warn`, а не блокировку. На корпусе из 52 образцов проверка диапазонов v0.4 дала **16/32** ложных срабатываний и **20/20** истинных; v0.5 дала **8/32** ложных `warn`/`block`, **0/32** ложных блокировок и **20/20** истинных. Повтор: `cargo test --locked --test unicode_corpus -- --nocapture`. Настройка, остаточный риск и переопределения `unicode_check` для отдельных tools — в [docs/unicode-multilingual.md](docs/unicode-multilingual.md).
 
+### Измеритель исходящих аргументов, квитанции с привязкой к политике, сетевая изоляция и skill lock
+
+Поверх v0.5.0 добавлены четыре механизма. Политики без новых полей остаются валидными, а измеритель исходящих аргументов выключен, пока его явно не включат.
+
+#### Измеритель энтропии и байтового бюджета исходящих аргументов
+
+Включайте измеритель, когда вызов с высокоэнтропийным блоком в аргументах или с превышением байтового бюджета за минуту нужно отправить в карантин. Wardgate склеивает строковые листья аргументов `tools/call` и считает энтропию Шеннона в битах на байт. Обычный текст обычно даёт около 4,0–4,7 бита, а base64, ключи и сжатые дампы — выше 5,5. Рекомендуемый потолок — `max_entropy_bits: 5.5`; он же действует по умолчанию, если задано `egress_meter: true`, а само поле опущено. Выборки короче `entropy_min_bytes` (по умолчанию 32) не проверяются, пока скользящее окно сессии не превысит эту длину.
+
+`max_egress_bytes_per_min` считает те же байты аргументов по сессии в скользящем окне 60 секунд. При срабатывании вызов не пересылается и записывается как `decision: quarantine` с `rule_id` `egress_entropy` или `egress_budget`. В событие аудита попадают правило, энтропия, число байт и пороги, но не сами аргументы: они остаются keyed-дайджестом BLAKE3.
+
+#### Квитанции с привязкой к политике
+
+Каждый новый лист аудита несёт `policy_hash = hex(BLAKE3(JCS(compiled policy)))`, поэтому решение привязано к той политике, которая его приняла. Журналы, записанные до появления этого поля, по-прежнему проверяются. Подписанная квитанция Policy-Bound Receipt содержит `leaf_index`, `tree_size`, путь включения RFC 6962, `policy_hash`, `decision` и `timestamp_ns`.
+
+`--receipt-dir` пишет по одной квитанции на лист аудита во время работы шлюза, а `wardgate receipt` выпускает квитанцию для уже записанного листа. `wardgate verify-receipt` проверяет квитанцию офлайн: подпись Ed25519, доказательство включения RFC 6962 за \(O(\log n)\) и совпадение `policy_hash` с переданной политикой. Подменённое доказательство, корень или хеш политики приводят к отказу.
+
+Checkpoint остаются заметками C2SP `tlog-checkpoint` с подписью Ed25519. `SignatureAlg` называет `ed25519` и резервирует `ml-dsa-65` под будущий аудированный крейт; эта сборка по-прежнему отклоняет production-проверку `ml-dsa-65`.
+
+#### Изоляция в network namespace
+
+На Linux `wrap` запускает дочерний процесс в непривилегированных user и network namespace (`CLONE_NEWUSER|CLONE_NEWNET`), если политика не выдаёт сетевой доступ, то есть по умолчанию сети нет. В новом namespace нет рабочих сетевых интерфейсов. Дочерний процесс сохраняет сеть хоста, если задано `sandbox.isolate_network: false`, если непусты `sandbox.tcp_ports` или `sandbox.network_allow` либо если хотя бы один инструмент без `deny` задаёт `domain_allow` или `network: allow`. Такие гранты отдельных инструментов учитываются один раз для всего обёрнутого процесса: namespace выбирается при его запуске, а не на каждом вызове.
+
+Если ядро или хост запрещает непривилегированные user namespace, по умолчанию шлюз предупреждает и продолжает работу; `--require-sandbox` завершает запуск с ошибкой. На не-Linux хостах остаётся прежнее предупреждение.
+
+#### Допуск по skill lock
+
+`defaults.require_skill_lock: true` загружает `skill.lock.json` (или путь из `defaults.skill_lock`) до wrap или run. Манифест содержит BLAKE3-хеш своего JCS-канонического тела и список `capabilities`. Отсутствующий, подменённый или несовпадающий lock не даёт шлюзу стартовать. `tools/call`, имя которого не указано в `capabilities`, отклоняется с `rule_id: skill_lock`.
+
+```yaml
+defaults:
+  egress_meter: true
+  max_entropy_bits: 5.5
+  max_egress_bytes_per_min: 1048576
+  require_skill_lock: true
+  skill_lock: skill.lock.json
+sandbox:
+  isolate_network: true
+  network_allow: []
+```
+
 Опциональный статический preflight до wrap или rollout:
 
 ```sh
@@ -221,6 +261,10 @@ wardgate proof --log audit.jsonl --index 0 --out inclusion.json
 wardgate verify-proof --proof inclusion.json
 wardgate proof --log audit.jsonl --old-size 1 --out consistency.json
 wardgate verify-proof --proof consistency.json
+wardgate wrap --policy policy.yaml --audit-log audit.jsonl --signing-key keys/wardgate.key \
+  --checkpoint audit.checkpoint --receipt-dir receipts -- your-mcp-server
+wardgate verify-receipt --receipt receipts/00000000000000000001.receipt.json \
+  --policy policy.yaml --pubkey keys/wardgate.pub --checkpoint audit.checkpoint
 ```
 
 ```sh
