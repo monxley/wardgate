@@ -180,7 +180,33 @@ tools:
   - {name: fetch_page, action: allow, unicode_check: warn, unicode_exemptions: [soft_hyphen, bom]}
 ```
 
-Enable the egress meter when you want high-entropy argument blobs or a per-minute byte budget to quarantine a call. Recommended `max_entropy_bits` is `5.5`. Audit events record the rule, entropy and byte counts; they do not store the raw argument.
+### Egress meter, policy-bound receipts, network isolation and skill lock
+
+Four controls land on top of v0.5.0. Policies that omit the new fields stay valid, and the egress meter stays off until it is enabled.
+
+#### Egress Entropy & Byte-Budget Meter
+
+Enable the meter when high-entropy argument blobs or a per-minute byte budget should quarantine a call. Wardgate concatenates the string leaves of `tools/call` arguments and measures Shannon entropy in bits per byte. Ordinary prose usually sits around 4.0–4.7 bits; base64, keys and compressed dumps sit above 5.5. The recommended ceiling is `max_entropy_bits: 5.5`, which is also the default when `egress_meter: true` and the field is omitted. Samples shorter than `entropy_min_bytes` (default 32) are ignored unless the rolling session window has already grown past that length.
+
+`max_egress_bytes_per_min` counts the same argument bytes per session over a rolling 60-second window. A trip does not forward the call and records `decision: quarantine` with `rule_id` `egress_entropy` or `egress_budget`. The audit event stores the rule, entropy, byte counts and thresholds, but never the raw arguments: they stay a keyed BLAKE3 digest.
+
+#### Policy-Bound Receipts
+
+Each new audit leaf carries `policy_hash = hex(BLAKE3(JCS(compiled policy)))`, so a decision is tied to the exact policy that produced it. Logs written before this field remain verifiable. A signed Policy-Bound Receipt holds `leaf_index`, `tree_size`, the RFC 6962 inclusion path, `policy_hash`, `decision` and `timestamp_ns`.
+
+`--receipt-dir` writes one receipt per audit leaf while the gateway runs, and `wardgate receipt` issues one for an existing leaf afterwards. `wardgate verify-receipt` checks the receipt offline: the Ed25519 signature, the RFC 6962 inclusion proof in \(O(\log n)\), and that `policy_hash` matches the supplied policy. A tampered proof, root or policy hash fails closed.
+
+Checkpoints stay C2SP `tlog-checkpoint` notes signed with Ed25519. `SignatureAlg` names `ed25519` and reserves `ml-dsa-65` for a future audited crate; this build still rejects production `ml-dsa-65` verification.
+
+#### Network namespace isolation
+
+On Linux, `wrap` starts the child in an unprivileged user and network namespace (`CLONE_NEWUSER|CLONE_NEWNET`) unless the policy grants network access, so the default is zero network access. The new namespace starts with no usable interfaces. The child keeps host networking when `sandbox.isolate_network: false`, when `sandbox.tcp_ports` or `sandbox.network_allow` is non-empty, or when any non-deny tool sets `domain_allow` or `network: allow`. Those per-tool grants are evaluated once for the wrapped child, because the namespace is chosen when the child starts, not on each call.
+
+If the kernel or host forbids unprivileged user namespaces, the default mode warns and continues; `--require-sandbox` fails closed. Non-Linux hosts keep the previous warning path.
+
+#### Skill lock admission
+
+`defaults.require_skill_lock: true` loads `skill.lock.json` (or the path in `defaults.skill_lock`) before wrap or run. The manifest carries a BLAKE3 hash of its JCS-canonical body and a `capabilities` list. A missing, tampered or mismatched lock refuses startup. A `tools/call` whose name is not listed in `capabilities` is denied with `rule_id: skill_lock`.
 
 ```yaml
 defaults:
@@ -193,8 +219,6 @@ sandbox:
   isolate_network: true
   network_allow: []
 ```
-
-`wrap` isolates the child with `CLONE_NEWUSER|CLONE_NEWNET` unless `sandbox.isolate_network: false`, `tcp_ports`, `network_allow`, a tool `domain_allow`, or `network: allow` grants host networking. On kernels that forbid unprivileged user namespaces the gateway warns and continues unless `--require-sandbox` is set.
 
 Optional static preflight, before wrap or rollout:
 
