@@ -27,6 +27,7 @@ pub fn run(
     let mut checks = Vec::new();
     checks.push(landlock_check());
     checks.push(seccomp_check());
+    checks.push(netns_check());
     if let Some(path) = policy {
         match fs::read_to_string(path).and_then(|yaml| {
             PolicyEngine::from_yaml(&yaml).map_err(|e| std::io::Error::other(e.to_string()))
@@ -131,6 +132,22 @@ fn landlock_check() -> Check {
             level: Level::Warn,
             name: "landlock",
             detail: "Landlock requires Linux".into(),
+        }
+    }
+}
+
+fn netns_check() -> Check {
+    if crate::sandbox::netns_available() {
+        Check {
+            level: Level::Ok,
+            name: "netns",
+            detail: "unprivileged CLONE_NEWUSER|CLONE_NEWNET is available".into(),
+        }
+    } else {
+        Check {
+            level: Level::Warn,
+            name: "netns",
+            detail: "unprivileged network namespace isolation is unavailable on this host".into(),
         }
     }
 }

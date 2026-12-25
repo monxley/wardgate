@@ -2,6 +2,11 @@ use anyhow::{ensure, Result};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
+/// Recommended Shannon entropy ceiling for high-entropy blobs (base64, keys,
+/// compressed dumps). Ordinary prose typically sits near 4.0–4.7 bits/byte.
+pub const DEFAULT_MAX_ENTROPY_BITS: f64 = 5.5;
+pub const DEFAULT_ENTROPY_MIN_BYTES: usize = 32;
+
 const MAX_SECRET_PATTERNS: usize = 32;
 const MAX_SECRET_ALLOWLIST: usize = 64;
 const MAX_SESSION_RULES: usize = 32;
@@ -17,13 +22,23 @@ pub enum Action {
     RequireApproval,
 }
 
-#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolsListMode {
     Off,
     #[default]
     Warn,
     Block,
+}
+
+/// Per-tool network grant used with process network-namespace isolation.
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    #[default]
+    Inherit,
+    Allow,
+    Deny,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
@@ -75,7 +90,7 @@ impl UnicodeExemption {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub version: u32,
@@ -85,7 +100,7 @@ pub struct Policy {
     pub sandbox: Sandbox,
     pub tools: Vec<Rule>,
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     pub redact_secrets_in_responses: bool,
@@ -118,6 +133,19 @@ pub struct Defaults {
     pub unicode_check: UnicodeCheckMode,
     /// Skip named Unicode classes globally. Prefer contextual defaults unless a tool needs this.
     pub unicode_exemptions: Vec<UnicodeExemption>,
+    /// Enable the egress entropy meter. When true and `max_entropy_bits` is omitted,
+    /// the recommended ceiling [`DEFAULT_MAX_ENTROPY_BITS`] is used.
+    pub egress_meter: bool,
+    /// Shannon entropy ceiling in bits per byte. Omit to disable unless `egress_meter` is true.
+    pub max_entropy_bits: Option<f64>,
+    /// Ignore entropy checks for concatenated arguments shorter than this.
+    pub entropy_min_bytes: usize,
+    /// Cumulative argument-byte budget per session per rolling minute.
+    pub max_egress_bytes_per_min: Option<u64>,
+    /// Require a verified `skill.lock.json` before launching a wrapped server.
+    pub require_skill_lock: bool,
+    /// Path to the skill lock manifest. Defaults to `skill.lock.json` when required.
+    pub skill_lock: Option<String>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -141,10 +169,37 @@ impl Default for Defaults {
             session_rules: Vec::new(),
             unicode_check: UnicodeCheckMode::Inherit,
             unicode_exemptions: Vec::new(),
+            egress_meter: false,
+            max_entropy_bits: None,
+            entropy_min_bytes: DEFAULT_ENTROPY_MIN_BYTES,
+            max_egress_bytes_per_min: None,
+            require_skill_lock: false,
+            skill_lock: None,
         }
     }
 }
-#[derive(Debug, Clone, Deserialize)]
+impl Defaults {
+    /// Effective entropy ceiling. `None` means the meter is off.
+    pub fn entropy_limit(&self) -> Option<f64> {
+        if let Some(bits) = self.max_entropy_bits {
+            Some(bits)
+        } else if self.egress_meter {
+            Some(DEFAULT_MAX_ENTROPY_BITS)
+        } else {
+            None
+        }
+    }
+    pub fn skill_lock_path(&self) -> Option<&str> {
+        if let Some(path) = self.skill_lock.as_deref() {
+            Some(path)
+        } else if self.require_skill_lock {
+            Some("skill.lock.json")
+        } else {
+            None
+        }
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRule {
     pub name: String,
@@ -157,20 +212,20 @@ pub struct SessionRule {
     pub then_tools: Vec<String>,
     pub action: Action,
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretPattern {
     pub name: String,
     pub pattern: String,
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretAllow {
     pub pattern: String,
     #[serde(default)]
     pub tools: Vec<String>,
 }
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Sandbox {
     #[serde(alias = "read_only_paths")]
@@ -179,8 +234,18 @@ pub struct Sandbox {
     pub read_write: Vec<String>,
     #[serde(alias = "allowed_tcp_ports")]
     pub tcp_ports: Vec<u16>,
+    /// Isolate the wrapped child in a new network namespace. Omit to isolate
+    /// unless the policy grants network access.
+    pub isolate_network: Option<bool>,
+    /// Explicit network allowlist. A non-empty list grants child network access.
+    pub network_allow: Vec<String>,
 }
-#[derive(Debug, Clone, Deserialize)]
+impl Sandbox {
+    pub fn wants_isolation(&self) -> bool {
+        self.isolate_network.unwrap_or(true)
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub name: String,
@@ -199,6 +264,9 @@ pub struct Rule {
     /// Skip named Unicode classes for this tool. Empty means inherit defaults.
     #[serde(default)]
     pub unicode_exemptions: Vec<UnicodeExemption>,
+    /// Per-tool network grant. `allow` keeps host networking for the wrapped server.
+    #[serde(default)]
+    pub network: NetworkMode,
 }
 
 pub fn compile_secret_regex(pattern: &str) -> Result<regex::Regex> {
@@ -228,6 +296,26 @@ impl Policy {
             d.burst.is_none() || d.rate_per_second.is_some(),
             "burst requires rate_per_second"
         );
+        if let Some(bits) = d.max_entropy_bits {
+            ensure!(
+                bits.is_finite() && bits > 0.0 && bits <= 8.0,
+                "max_entropy_bits must be in (0, 8]"
+            );
+        }
+        ensure!(
+            d.entropy_min_bytes > 0,
+            "entropy_min_bytes must be positive"
+        );
+        ensure!(
+            d.max_egress_bytes_per_min != Some(0),
+            "max_egress_bytes_per_min must be positive"
+        );
+        if let Some(path) = &d.skill_lock {
+            ensure!(!path.trim().is_empty(), "empty skill_lock");
+        }
+        for host in &self.sandbox.network_allow {
+            ensure!(!host.trim().is_empty(), "empty network_allow entry");
+        }
         if let Some(pin) = &d.tools_list_pin {
             ensure!(!pin.trim().is_empty(), "empty tools_list_pin");
         }

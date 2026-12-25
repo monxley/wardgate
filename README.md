@@ -10,7 +10,7 @@
 
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery and optional `tools/call` results, correlates response audit events to the originating tool, supports session taint rules, approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
-v0.5.0 on this revision adds contextual Unicode inspection for multilingual MCP traffic, 16 documentation-only security audit skills under `.cursor/skills/`, `ed25519-dalek` 3.0.0 (`curve25519-dalek` 5.1.0, closing `RUSTSEC-2026-0620`), a non-loopback HTTP bind auth guard, and unauthenticated loopback `Host` / foreign `Origin` checks. Existing v0.1–v0.4 policies remain valid. This documentation update does not create a release tag.
+This revision adds an optional egress entropy and byte-budget meter, policy-bound audit receipts with `wardgate verify-receipt`, rootless Linux network-namespace isolation for wrapped children, and an optional `skill.lock.json` admission hook. v0.5.0 contextual Unicode inspection, `ed25519-dalek` 3.0.0 and the HTTP bind guards remain in place. Existing v0.1–v0.5 policies that omit the new fields stay valid. The egress meter stays off until enabled. Wrapped children default to a fresh network namespace unless the policy grants network access. This documentation update does not create a release tag.
 
 ```mermaid
 flowchart TD
@@ -180,6 +180,22 @@ tools:
   - {name: fetch_page, action: allow, unicode_check: warn, unicode_exemptions: [soft_hyphen, bom]}
 ```
 
+Enable the egress meter when you want high-entropy argument blobs or a per-minute byte budget to quarantine a call. Recommended `max_entropy_bits` is `5.5`. Audit events record the rule, entropy and byte counts; they do not store the raw argument.
+
+```yaml
+defaults:
+  egress_meter: true
+  max_entropy_bits: 5.5
+  max_egress_bytes_per_min: 1048576
+  require_skill_lock: true
+  skill_lock: skill.lock.json
+sandbox:
+  isolate_network: true
+  network_allow: []
+```
+
+`wrap` isolates the child with `CLONE_NEWUSER|CLONE_NEWNET` unless `sandbox.isolate_network: false`, `tcp_ports`, `network_allow`, a tool `domain_allow`, or `network: allow` grants host networking. On kernels that forbid unprivileged user namespaces the gateway warns and continues unless `--require-sandbox` is set.
+
 Optional static preflight, before wrap or rollout:
 
 ```sh
@@ -229,6 +245,10 @@ wardgate proof --log audit.jsonl --index 0 --out inclusion.json
 wardgate verify-proof --proof inclusion.json
 wardgate proof --log audit.jsonl --old-size 1 --out consistency.json
 wardgate verify-proof --proof consistency.json
+wardgate wrap --policy policy.yaml --audit-log audit.jsonl --signing-key keys/wardgate.key \
+  --checkpoint audit.checkpoint --receipt-dir receipts -- your-mcp-server
+wardgate verify-receipt --receipt receipts/00000000000000000001.receipt.json \
+  --policy policy.yaml --pubkey keys/wardgate.pub --checkpoint audit.checkpoint
 ```
 
 ```sh
@@ -283,7 +303,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Verification & ADRs
 
-Local test suite (`cargo test --locked`): **164/164 passed** (60 unit tests, 87 attack-suite scenarios, 10 CLI tests, 3 integration tests, 2 Unicode corpus tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` adds the preview signer test (**165** with that feature).
+Local test suite (`cargo test --locked`): **182/182 passed** (68 unit tests, 94 attack-suite scenarios, 13 CLI tests, 3 integration tests, 2 Unicode corpus tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` adds the preview signer test (**183** with that feature).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
@@ -292,6 +312,7 @@ Architecture Decision Records:
 - [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
 - [ADR 005 — v0.4 response integrity, taint and preflight](docs/adr/005-v0.4-response-integrity-taint-preflight.md)
 - [ADR 006 — v0.5 contextual Unicode inspection](docs/adr/006-v0.5-contextual-unicode.md)
+- [ADR 007 — Egress meter, policy-bound receipts, netns and skill lock](docs/adr/007-egress-receipts-netns-lock.md)
 - [Multilingual Unicode inspection](docs/unicode-multilingual.md)
 
 ## Security & Ciphra synergy

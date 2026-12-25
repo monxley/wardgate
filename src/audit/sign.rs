@@ -1,6 +1,36 @@
 use anyhow::Result;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
+/// Signature algorithms understood by this build.
+/// `MlDsa65` is reserved so receipts and checkpoints can name the future suite
+/// without changing the enum shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureAlg {
+    Ed25519,
+    MlDsa65,
+}
+
+impl SignatureAlg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa65 => "ml-dsa-65",
+        }
+    }
+    pub fn parse(alg: &str) -> Result<Self> {
+        reject_unknown_alg(alg)?;
+        match alg {
+            "ed25519" => Ok(Self::Ed25519),
+            "ml-dsa-65" => Ok(Self::MlDsa65),
+            #[cfg(feature = "pq-preview")]
+            "ml-dsa-65-preview" => {
+                anyhow::bail!("ml-dsa-65-preview is a test adapter and is not a receipt algorithm")
+            }
+            other => anyhow::bail!("unknown signature algorithm {other}"),
+        }
+    }
+}
+
 /// Signature boundary for checkpoint and Ciphra envelopes.
 /// v0.1/v0.2 production checkpoints remain Ed25519.
 pub trait CheckpointSigner: Send + Sync {
@@ -118,6 +148,13 @@ mod tests {
         assert!(reject_unknown_alg("ed25519").is_ok());
         assert!(reject_unknown_alg("ml-dsa-65").is_err());
         assert!(reject_unknown_alg("rsa").is_err());
+        assert_eq!(SignatureAlg::Ed25519.as_str(), "ed25519");
+        assert_eq!(SignatureAlg::MlDsa65.as_str(), "ml-dsa-65");
+        assert_eq!(
+            SignatureAlg::parse("ed25519").unwrap(),
+            SignatureAlg::Ed25519
+        );
+        assert!(SignatureAlg::parse("ml-dsa-65").is_err());
     }
     #[cfg(feature = "pq-preview")]
     #[test]

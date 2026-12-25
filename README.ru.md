@@ -10,7 +10,7 @@
 
 Wardgate прозрачно стоит между MCP-клиентами и локальными (`stdio`) или удалёнными (`Streamable HTTP / SSE`) MCP-серверами. Он применяет детерминированную YAML-политику к `tools/call` и `resources/read`, может изолировать локальные дочерние серверы через Linux `Landlock` + `seccomp-bpf`, блокирует или редактирует утечки секретов и каналы эксфильтрации, проверяет discovery `tools/list` и опционально результаты `tools/call`, связывает аудит ответов с исходным инструментом, поддерживает правила session taint, шлюзы подтверждения и поэтапный rollout в режиме observe, а каждое решение записывает в криптографически проверяемый **журнал аудита RFC 6962 BLAKE3 Merkle** с **подписанными checkpoint Ed25519** и опциональными доказательствами включения.
 
-v0.5.0 в этой ревизии добавляет контекстную Unicode-проверку многоязычного MCP-трафика, 16 навыков аудита безопасности только из документации в `.cursor/skills/`, `ed25519-dalek` 3.0.0 (`curve25519-dalek` 5.1.0, закрывает `RUSTSEC-2026-0620`), защиту HTTP bind вне loopback и проверки `Host` / чужого `Origin` для неаутентифицированного loopback. Политики v0.1–v0.4 остаются валидными. Это обновление документации не создаёт релизный тег.
+Эта ревизия добавляет опциональный измеритель энтропии и байтового бюджета исходящих аргументов, квитанции аудита с привязкой к политике и `wardgate verify-receipt`, rootless-изоляцию network namespace для обёрнутых дочерних процессов и опциональный допуск по `skill.lock.json`. Контекстная Unicode-проверка v0.5.0, `ed25519-dalek` 3.0.0 и защиты HTTP bind сохраняются. Политики v0.1–v0.5 без новых полей остаются валидными. Измеритель энтропии выключен, пока его явно не включат. Обёрнутые дети по умолчанию получают новый network namespace, если политика не выдаёт сетевой доступ. Это обновление документации не создаёт релизный тег.
 
 ```mermaid
 flowchart TD
@@ -275,7 +275,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Проверка и ADR
 
-Локальный набор тестов (`cargo test --locked`): **164/164 passed** (60 unit-тестов, 87 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` добавляет тест preview-подписанта (**165** с этой фичей).
+Локальный набор тестов (`cargo test --locked`): **182/182 passed** (68 unit-тестов, 94 сценария attack-suite, 13 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` добавляет тест preview-подписанта (**183** с этой фичей).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
@@ -284,6 +284,7 @@ Architecture Decision Records:
 - [ADR 004 — v0.3 operations, identity and witness](docs/adr/004-v0.3-operations-identity-witness.md)
 - [ADR 005 — v0.4 response integrity, taint and preflight](docs/adr/005-v0.4-response-integrity-taint-preflight.md)
 - [ADR 006 — v0.5 contextual Unicode inspection](docs/adr/006-v0.5-contextual-unicode.md)
+- [ADR 007 — Egress meter, policy-bound receipts, netns and skill lock](docs/adr/007-egress-receipts-netns-lock.md)
 - [Multilingual Unicode inspection](docs/unicode-multilingual.md)
 
 ## Безопасность и связка с Ciphra

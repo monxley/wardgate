@@ -204,6 +204,32 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Verify a signed policy-bound receipt offline.
+    VerifyReceipt {
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        #[arg(long)]
+        root: Option<String>,
+    },
+    /// Write a signed policy-bound receipt for one audit leaf.
+    Receipt {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        index: u64,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 #[derive(Subcommand)]
 enum PolicyCmd {
@@ -353,6 +379,9 @@ struct Options {
     fail_on: FailOnArg,
     #[arg(long, default_value_t = 30)]
     preflight_timeout_secs: u64,
+    /// Directory for signed policy-bound receipts, one file per audit leaf.
+    #[arg(long)]
+    receipt_dir: Option<PathBuf>,
 }
 fn load(path: &Path) -> Result<PolicyEngine> {
     PolicyEngine::from_yaml(&fs::read_to_string(path)?)
@@ -373,11 +402,22 @@ impl Options {
         let publish = self.checkpoint.is_some() || self.checkpoint_sink.is_some();
         ensure!(
             self.audit_log.is_some()
-                || (!publish && self.deployment_key.is_none() && self.signing_key.is_none()),
+                || (!publish
+                    && self.deployment_key.is_none()
+                    && self.signing_key.is_none()
+                    && self.receipt_dir.is_none()),
             "audit options require --audit-log"
         );
         ensure!(
-            publish == self.signing_key.is_some(),
+            publish == self.signing_key.is_some() || self.receipt_dir.is_some(),
+            "checkpoint output requires --signing-key and vice versa"
+        );
+        ensure!(
+            self.receipt_dir.is_none() || self.signing_key.is_some(),
+            "--receipt-dir requires --signing-key"
+        );
+        ensure!(
+            self.signing_key.is_none() || publish || self.receipt_dir.is_some(),
             "checkpoint output requires --signing-key and vice versa"
         );
         let policy = load(&self.policy)?;
@@ -408,8 +448,10 @@ impl Options {
             Some(url) => Box::new(WebhookApprovalGate::new(url, timeout)?),
             None => Box::new(TtyApprovalGate { timeout }),
         };
+        let signing_key = self.signing_key.clone();
         let publisher = self
             .signing_key
+            .filter(|_| publish)
             .map(|key| {
                 let publisher = Publisher::new(&key, self.checkpoint, self.checkpoint_sink)?;
                 if !self.witness.is_empty() {
@@ -438,8 +480,21 @@ impl Options {
                 )
             })
             .transpose()?;
+        if let (Some(log), Some(dir), Some(key)) = (
+            audit.as_ref(),
+            self.receipt_dir.as_ref(),
+            signing_key.as_ref(),
+        ) {
+            log.enable_receipts(dir, key)?;
+        }
         let mut gateway = Gateway::new(policy, approval, audit, self.observe);
-        gateway.policy_path = Some(self.policy);
+        gateway.policy_path = Some(self.policy.clone());
+        if gateway.policy.defaults().require_skill_lock {
+            anyhow::ensure!(
+                gateway.policy.skill_lock().is_some(),
+                "require_skill_lock is set but skill.lock.json was not verified"
+            );
+        }
         if let Some(endpoint) = self.otel_endpoint {
             gateway.otel = Some(Exporter::start(&endpoint)?);
         }
@@ -963,6 +1018,90 @@ async fn main() -> Result<()> {
             let transition = audit::ciphra::bridge(&checkpoint, pubkey.as_deref())?;
             let json = serde_json::to_vec_pretty(&transition)?;
             write_out(out, &json)
+        }
+        Commands::VerifyReceipt {
+            receipt,
+            policy,
+            pubkey,
+            checkpoint,
+            root,
+        } => {
+            let loaded = audit::receipt::load(&receipt)?;
+            let expected = audit::receipt::policy_hash_from_yaml(&fs::read_to_string(&policy)?)?;
+            let key = pubkey
+                .as_deref()
+                .map(|p| -> Result<_> {
+                    let bytes: [u8; 32] = fs::read(p)?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid public key length"))?;
+                    Ok(ed25519_dalek::VerifyingKey::from_bytes(&bytes)?)
+                })
+                .transpose()?;
+            let checkpoint_root = if let Some(path) = checkpoint.as_deref() {
+                let cp = audit::checkpoint::read(path, key.as_ref())?;
+                Some(hex::encode(cp.root))
+            } else {
+                root
+            };
+            match audit::receipt::verify(
+                &loaded,
+                key.as_ref(),
+                Some(&expected),
+                checkpoint_root.as_deref(),
+            ) {
+                Ok(()) => {
+                    println!(
+                        "receipt valid leaf_index={} tree_size={} policy_hash={}",
+                        loaded.leaf_index, loaded.tree_size, loaded.policy_hash
+                    );
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("receipt verification failed: {e:#}");
+                    std::process::exit(2)
+                }
+            }
+        }
+        Commands::Receipt {
+            log,
+            index,
+            policy,
+            signing_key,
+            out,
+        } => {
+            let (tree, leaves) = audit::log::load_leaves(&log)?;
+            ensure!(index < tree.size, "leaf index out of range");
+            let bytes = fs::read(&log)?;
+            let line = bytes
+                .split(|b| *b == b'\n')
+                .nth(index as usize)
+                .context("missing audit leaf")?;
+            let entry: audit::AuditEntry = serde_json::from_slice(line)?;
+            let policy_hash = if entry.policy_hash.is_empty() {
+                audit::receipt::policy_hash_from_yaml(&fs::read_to_string(&policy)?)?
+            } else {
+                let expected =
+                    audit::receipt::policy_hash_from_yaml(&fs::read_to_string(&policy)?)?;
+                ensure!(
+                    entry.policy_hash == expected,
+                    "audit leaf policy_hash does not match the supplied policy"
+                );
+                entry.policy_hash
+            };
+            let key = ed25519_dalek::SigningKey::from_bytes(&{
+                let raw = fs::read(&signing_key)?;
+                raw.try_into()
+                    .map_err(|_| anyhow::anyhow!("expected raw 32-byte key"))?
+            });
+            let receipt = audit::receipt::issue(
+                &leaves,
+                index,
+                &policy_hash,
+                &entry.decision,
+                entry.timestamp_ns,
+                &key,
+            )?;
+            write_out(out, &serde_json::to_vec_pretty(&receipt)?)
         }
     }
 }

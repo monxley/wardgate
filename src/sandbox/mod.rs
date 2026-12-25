@@ -3,7 +3,25 @@ use tokio::process::Command;
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
+mod netns;
+#[cfg(target_os = "linux")]
 mod seccomp;
+
+pub fn netns_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        netns::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// True when the wrapped child should enter a fresh network namespace.
+pub fn isolate_network(config: &Sandbox, network_granted: bool) -> bool {
+    config.wants_isolation() && !network_granted
+}
 
 fn sensitive(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
@@ -67,13 +85,32 @@ pub fn seccomp_available() -> bool {
 }
 
 pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow::Result<()> {
+    configure_with_network(cmd, config, required, false)
+}
+
+pub fn configure_with_network(
+    cmd: &mut Command,
+    config: &Sandbox,
+    required: bool,
+    network_granted: bool,
+) -> anyhow::Result<()> {
     cmd.env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| !sensitive(&k.to_string_lossy())));
+    let isolate = isolate_network(config, network_granted);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = config;
         anyhow::ensure!(!required, "sandbox requires Linux");
         tracing::warn!("sandbox unavailable: Linux Landlock/seccomp is not supported on this host");
+        if isolate {
+            anyhow::ensure!(
+                !required,
+                "network namespace isolation requires Linux unprivileged CLONE_NEWNET"
+            );
+            tracing::warn!(
+                "network namespace isolation unavailable on this host; child keeps host networking"
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -99,17 +136,46 @@ pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow:
                 None
             }
         };
-        match (rules.is_some(), filter.is_some(), landlock_abi()) {
-            (true, true, Some(abi)) => {
+        let netns_ok = if isolate {
+            match netns::available() {
+                true => true,
+                false => {
+                    optional(anyhow::anyhow!(
+                        "unprivileged CLONE_NEWNET is unavailable on this kernel or host"
+                    ))?;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        match (
+            rules.is_some(),
+            filter.is_some(),
+            landlock_abi(),
+            isolate,
+            netns_ok,
+        ) {
+            (true, true, Some(abi), true, true) => {
+                tracing::info!("sandbox active (landlock abi={abi}, seccomp=on, netns=isolated)");
+            }
+            (true, true, Some(abi), _, _) => {
                 tracing::info!("sandbox active (landlock abi={abi}, seccomp=on)");
             }
-            (landlock, seccomp, abi) => {
+            (landlock, seccomp, abi, isolate, netns) => {
                 tracing::warn!(
-                    "sandbox degraded (landlock={}, seccomp={}, abi={})",
+                    "sandbox degraded (landlock={}, seccomp={}, abi={}, netns={})",
                     if landlock { "on" } else { "off" },
                     if seccomp { "on" } else { "off" },
                     abi.map(|v| v.to_string())
-                        .unwrap_or_else(|| "unavailable".into())
+                        .unwrap_or_else(|| "unavailable".into()),
+                    if isolate && netns {
+                        "isolated"
+                    } else if isolate {
+                        "unavailable"
+                    } else {
+                        "host"
+                    }
                 );
             }
         }
@@ -127,6 +193,15 @@ pub fn configure(cmd: &mut Command, config: &Sandbox, required: bool) -> anyhow:
                     }
                     Ok(())
                 };
+                if netns_ok {
+                    if let Err(err) = netns::isolate_current() {
+                        if required {
+                            return Err(err);
+                        }
+                        let msg = b"wardgate: warning: child netns isolation degraded\n";
+                        libc::write(2, msg.as_ptr().cast(), msg.len());
+                    }
+                }
                 check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)?;
                 if let Some(fd) = &rules {
                     check(libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0)?;

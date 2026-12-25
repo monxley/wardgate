@@ -3,6 +3,7 @@ mod hardening;
 mod v03;
 mod v04;
 mod v05;
+mod v06;
 
 use serde_json::{json, Value};
 use wardgate::{

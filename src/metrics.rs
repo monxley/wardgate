@@ -15,7 +15,7 @@ impl Metrics {
     pub fn inc_decision(&self, decision: &str) {
         let counter = match decision {
             "allow" => &self.allow,
-            "deny" => &self.deny,
+            "deny" | "quarantine" => &self.deny,
             "require_approval" => &self.approval,
             "redact" | "observe_redact" => &self.redact,
             "observe_deny" | "observe_require_approval" => &self.observe,

@@ -1,4 +1,5 @@
 mod decode;
+pub mod egress;
 mod exfil;
 mod secrets;
 use crate::policy::schema::{compile_secret_regex, Defaults};

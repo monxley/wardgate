@@ -5,7 +5,7 @@ use super::{
     Action, Policy,
 };
 use crate::{baseline::OutputBaseline, scanner::SecretConfig};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::RegexSet;
 use serde::Serialize;
@@ -25,6 +25,9 @@ struct Compiled {
     secrets: SecretConfig,
     session_rules: Vec<CompiledSessionRule>,
     baseline: Option<OutputBaseline>,
+    policy_hash: String,
+    skill_lock: Option<crate::lock::SkillLock>,
+    network_granted: bool,
 }
 struct CompiledSessionRule {
     name: String,
@@ -57,6 +60,7 @@ pub struct PolicyEngine {
     sessions: Mutex<HashMap<String, Quota>>,
     clients: Mutex<HashMap<String, Quota>>,
     store: Mutex<Option<QuotaStore>>,
+    egress: Mutex<crate::scanner::egress::EgressMeter>,
 }
 
 fn globs(patterns: &[String]) -> Result<GlobSet> {
@@ -96,6 +100,21 @@ fn compile(policy: Policy) -> Result<Compiled> {
         .as_deref()
         .map(|path| crate::baseline::load(Path::new(path)))
         .transpose()?;
+    let policy_hash = crate::audit::receipt::hash_policy(&policy);
+    let skill_lock = match policy.defaults.skill_lock_path() {
+        Some(path) => Some(
+            crate::lock::load(std::path::Path::new(path))
+                .with_context(|| format!("skill lock {path} failed verification"))?,
+        ),
+        None => None,
+    };
+    if policy.defaults.require_skill_lock {
+        anyhow::ensure!(
+            skill_lock.is_some(),
+            "require_skill_lock is set but no skill lock was loaded"
+        );
+    }
+    let network_granted = network_granted(&policy);
     Ok(Compiled {
         names: names.build()?,
         rules,
@@ -103,6 +122,22 @@ fn compile(policy: Policy) -> Result<Compiled> {
         secrets,
         session_rules,
         baseline,
+        policy_hash,
+        skill_lock,
+        network_granted,
+    })
+}
+
+fn network_granted(policy: &Policy) -> bool {
+    if !policy.sandbox.wants_isolation() {
+        return true;
+    }
+    if !policy.sandbox.tcp_ports.is_empty() || !policy.sandbox.network_allow.is_empty() {
+        return true;
+    }
+    policy.tools.iter().any(|rule| {
+        rule.action != Action::Deny
+            && (rule.network == super::schema::NetworkMode::Allow || !rule.domain_allow.is_empty())
     })
 }
 
@@ -140,6 +175,36 @@ impl PolicyEngine {
     }
     pub fn snapshot(&self) -> Policy {
         self.compiled().policy.clone()
+    }
+    pub fn policy_hash(&self) -> String {
+        self.compiled().policy_hash.clone()
+    }
+    pub fn network_granted(&self) -> bool {
+        self.compiled().network_granted
+    }
+    pub fn skill_lock(&self) -> Option<crate::lock::SkillLock> {
+        self.compiled().skill_lock.clone()
+    }
+    pub fn allows_capability(&self, tool: &str) -> bool {
+        self.compiled()
+            .skill_lock
+            .as_ref()
+            .is_none_or(|lock| lock.allows(tool))
+    }
+    pub fn check_egress(
+        &self,
+        session: Option<&str>,
+        args: &Value,
+    ) -> Option<crate::scanner::egress::EgressTrip> {
+        let defaults = self.defaults();
+        let payload = crate::scanner::egress::concat_arguments(args);
+        self.egress.lock().ok()?.observe(
+            session.unwrap_or("default"),
+            &payload,
+            defaults.entropy_limit(),
+            defaults.entropy_min_bytes,
+            defaults.max_egress_bytes_per_min,
+        )
     }
     pub fn baseline(&self) -> Option<OutputBaseline> {
         self.compiled().baseline.clone()
@@ -229,6 +294,7 @@ impl PolicyEngine {
             sessions: Mutex::default(),
             clients: Mutex::default(),
             store: Mutex::new(None),
+            egress: Mutex::new(crate::scanner::egress::EgressMeter::default()),
         })
     }
     /// Parse and compile `yaml` fully before swapping. On error the active policy stays.

@@ -6,5 +6,6 @@ pub mod schema;
 pub mod testdata;
 pub use engine::{Explanation, PolicyEngine};
 pub use schema::{
-    Action, Policy, ResponseMode, SessionRule, ToolsListMode, UnicodeCheckMode, UnicodeExemption,
+    Action, NetworkMode, Policy, ResponseMode, SessionRule, ToolsListMode, UnicodeCheckMode,
+    UnicodeExemption, DEFAULT_MAX_ENTROPY_BITS,
 };

@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod identity;
 pub mod init;
 pub mod inspect;
+pub mod lock;
 pub mod metrics;
 pub mod otel;
 pub mod policy;

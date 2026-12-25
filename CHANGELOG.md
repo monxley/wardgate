@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — egress meter, policy-bound receipts, netns and skill lock
+
+Standalone security upgrade on top of v0.5.0. Existing YAML that omits the new fields stays valid. This change does not create a release tag.
+
+### Added
+
+- Optional egress meter: Shannon entropy over `tools/call` arguments (`max_entropy_bits`, recommended `5.5`) and a rolling per-minute byte budget (`max_egress_bytes_per_min`). Trips quarantine the call and write a structured audit event without raw secret material.
+- `policy_hash` on new audit leaves, signed Policy-Bound Receipts, `--receipt-dir`, `wardgate receipt` and `wardgate verify-receipt`.
+- Rootless Linux `CLONE_NEWUSER|CLONE_NEWNET` isolation for wrapped children unless the policy grants network access. Unavailable kernels degrade with a warning unless `--require-sandbox` is set.
+- Optional `require_skill_lock` admission check for `skill.lock.json` canonical hashes and declared capabilities.
+- `SignatureAlg` names Ed25519 and reserves ML-DSA-65 for a future crate.
+
 ## 0.5.0 — 2026-12-24
 
 Contextual Unicode inspection for multilingual MCP traffic, with a published before/after corpus benchmark. Existing v0.1–v0.4 policies remain valid. This change does not create a release tag.

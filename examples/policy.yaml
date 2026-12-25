@@ -8,12 +8,19 @@ defaults:
   burst: 10
   redact_secrets_in_responses: true
   # unicode_check: inherit   # off | warn | block | inherit; see docs/unicode-multilingual.md
+  # egress_meter: true
+  # max_entropy_bits: 5.5
+  # max_egress_bytes_per_min: 1048576
+  # require_skill_lock: true
+  # skill_lock: skill.lock.json
 # Include executable and runtime dependencies in read_only when wrapping.
 # Sandbox paths and path_allow/path_deny entries must be absolute (or a glob starting with '*').
 sandbox:
   read_only: [/srv/data]
   read_write: [/tmp/wardgate]
   tcp_ports: [443]
+  # isolate_network: true    # default; tcp_ports/network_allow/domain_allow grant host networking
+  # network_allow: []
 # First matching name glob wins. A failed constraint always denies.
 tools:
   - name: "fs_read*"

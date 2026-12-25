@@ -622,3 +622,150 @@ fn sandbox_is_default_on_and_logs_status() {
         "{stderr}"
     );
 }
+
+#[test]
+fn verify_receipt_cli_round_trip_and_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wardgate"));
+        cmd.current_dir(dir.path());
+        cmd
+    };
+    assert!(cli()
+        .args(["keygen", "--out-dir", "."])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        path("policy.yaml"),
+        "version: 1\ntools: [{name: echo, action: allow}]",
+    )
+    .unwrap();
+    let mut child = cli()
+        .args([
+            "wrap",
+            "--policy",
+            "policy.yaml",
+            "--audit-log",
+            "log",
+            "--signing-key",
+            "wardgate.key",
+            "--checkpoint",
+            "cp",
+            "--receipt-dir",
+            "receipts",
+            "--",
+            "/bin/cat",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}}
+"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let receipt = fs::read_dir(path("receipts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let verify = cli()
+        .args([
+            "verify-receipt",
+            "--receipt",
+            receipt.to_str().unwrap(),
+            "--policy",
+            "policy.yaml",
+            "--pubkey",
+            "wardgate.pub",
+            "--checkpoint",
+            "cp",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify.status.success(), "{verify:?}");
+    let mut value: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    value["inclusion_proof"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::String("00".repeat(32)));
+    fs::write(path("tampered.json"), serde_json::to_vec(&value).unwrap()).unwrap();
+    let bad = cli()
+        .args([
+            "verify-receipt",
+            "--receipt",
+            "tampered.json",
+            "--policy",
+            "policy.yaml",
+            "--pubkey",
+            "wardgate.pub",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn wrap_isolates_network_namespace_without_grants() {
+    if !wardgate::sandbox::netns_available() {
+        eprintln!("skipping netns integration: unprivileged CLONE_NEWNET unavailable");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let host = fs::read_link("/proc/self/ns/net").unwrap();
+    let policy = dir.path().join("policy");
+    fs::write(&policy, "version: 1\ntools: []").unwrap();
+    let isolated = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/sh", "-c", "readlink /proc/self/ns/net"])
+        .output()
+        .unwrap();
+    assert!(isolated.status.success(), "{isolated:?}");
+    let child_ns = String::from_utf8_lossy(&isolated.stdout).trim().to_owned();
+    assert_ne!(child_ns, host.to_string_lossy());
+    fs::write(
+        &policy,
+        "version: 1\nsandbox: {isolate_network: false}\ntools: []",
+    )
+    .unwrap();
+    let granted = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/sh", "-c", "readlink /proc/self/ns/net"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&granted.stdout).trim(),
+        host.to_string_lossy()
+    );
+}
+
+#[test]
+fn skill_lock_cli_refuses_missing_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("policy"),
+        "version: 1\ndefaults: {require_skill_lock: true}\ntools: []",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--policy", "policy", "--", "/bin/true"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+}

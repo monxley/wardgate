@@ -90,7 +90,7 @@ impl Gateway {
         audit: Option<AuditLog>,
         observe: bool,
     ) -> Self {
-        Self {
+        let gateway = Self {
             policy,
             require_sandbox: false,
             audit,
@@ -101,6 +101,13 @@ impl Gateway {
             client_policies: Mutex::default(),
             sessions: Sessions::default(),
             otel: None,
+        };
+        gateway.bind_audit_policy();
+        gateway
+    }
+    fn bind_audit_policy(&self) {
+        if let Some(log) = &self.audit {
+            log.set_policy_hash(self.policy.policy_hash());
         }
     }
     fn observe_enabled(&self) -> bool {
@@ -117,6 +124,7 @@ impl Gateway {
         PolicyEngineRef::Default
     }
     fn record(&self, event: Event<'_>) -> bool {
+        self.bind_audit_policy();
         self.metrics.inc_decision(event.decision);
         if let Some(otel) = &self.otel {
             otel.emit(Event {
@@ -310,6 +318,20 @@ impl GatewayPipeline for Gateway {
                 ),
             }
         };
+        if action != Action::Deny && !self.policy.allows_capability(&request.tool) {
+            action = Action::Deny;
+            rule = "skill_lock".into();
+        }
+        if action != Action::Deny {
+            if let Some(trip) = self
+                .policy
+                .check_egress(call.session.as_deref(), &request.arguments)
+            {
+                tracing::warn!("{}", trip.audit_detail());
+                action = Action::Deny;
+                rule = trip.rule.into();
+            }
+        }
         if action != Action::Deny && self.policy.with_defaults(|d| !d.session_rules.is_empty()) {
             if let Some((sink_action, sink_rule)) = self.policy.session_sink(
                 |name| self.sessions.tainted(call.session.as_deref(), name),
@@ -359,10 +381,28 @@ impl GatewayPipeline for Gateway {
                 record("require_approval") && self.approval.approve(request).await
             }
         };
-        record(if allowed { "allow" } else { "deny" }) && allowed
+        let decision = if allowed {
+            "allow"
+        } else if matches!(rule.as_str(), "egress_entropy" | "egress_budget") {
+            "quarantine"
+        } else {
+            "deny"
+        };
+        record(decision) && allowed
     }
     fn configure_child(&self, cmd: &mut tokio::process::Command) -> anyhow::Result<()> {
-        sandbox::configure(cmd, &self.policy.sandbox(), self.require_sandbox)
+        if self.policy.defaults().require_skill_lock {
+            anyhow::ensure!(
+                self.policy.skill_lock().is_some(),
+                "require_skill_lock is set but skill.lock.json was not verified"
+            );
+        }
+        sandbox::configure_with_network(
+            cmd,
+            &self.policy.sandbox(),
+            self.require_sandbox,
+            self.policy.network_granted(),
+        )
     }
     fn response(&self, bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         self.response_in(bytes, None)

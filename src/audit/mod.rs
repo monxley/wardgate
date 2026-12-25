@@ -4,6 +4,7 @@ pub mod jcs;
 pub mod log;
 pub mod merkle;
 pub mod proof;
+pub mod receipt;
 pub mod report;
 pub mod sign;
 pub mod witness;
@@ -38,6 +39,9 @@ pub struct AuditEntry {
     pub latency_us: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_id: String,
+    /// BLAKE3 of the canonical compiled policy that authorized this leaf.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_hash: String,
 }
 pub struct Event<'a> {
     pub session: &'a str,
