@@ -174,6 +174,7 @@ impl Client {
                     .clone()
                     .oneshot(
                         Request::post("/mcp")
+                            .header("host", "localhost")
                             .header("content-type", "application/json")
                             .header("accept", "application/json, text/event-stream")
                             .body(Body::from(v.to_string()))

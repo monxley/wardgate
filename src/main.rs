@@ -635,6 +635,10 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            ensure!(
+                listen.ip().is_loopback() || auth.required(),
+                "refusing to expose the HTTP proxy on a non-loopback address without bearer auth"
+            );
             transport::http::run_with_authn(listen, upstream, gateway, auth).await
         }
         Commands::Wrap {

@@ -3,13 +3,14 @@ use crate::identity::{AuthMatch, Authn};
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::Request,
-    http::{HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     Json, Router,
 };
 use futures_util::StreamExt;
 use std::{
-    net::{SocketAddr, ToSocketAddrs},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
 };
 use url::Url;
@@ -46,6 +47,100 @@ fn pinned_client(upstream: &Url) -> anyhow::Result<reqwest::Client> {
         }
     }
     Ok(builder.build()?)
+}
+
+pub(crate) fn ensure_listen_auth(listen: SocketAddr, auth: &Authn) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        listen.ip().is_loopback() || auth.required(),
+        "refusing to expose the HTTP proxy on a non-loopback address without bearer auth"
+    );
+    Ok(())
+}
+
+fn valid_host_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+}
+
+fn loopback_host_header(value: &str) -> bool {
+    if value.is_empty() || value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port) = after.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (host, port)
+    } else if value.bytes().filter(|b| *b == b':').count() > 1 {
+        return false;
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        (host, Some(port))
+    } else {
+        (value, None)
+    };
+    if port.is_some_and(|port| !valid_host_port(port)) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host == Ipv4Addr::LOCALHOST.to_string()
+        || host == Ipv6Addr::LOCALHOST.to_string()
+}
+
+fn loopback_origin(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.path().is_empty() || url.path() == "/")
+    {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+async fn rebinding_guard(
+    axum::extract::State(auth): axum::extract::State<Authn>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if !auth.required() {
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .ok_or(StatusCode::BAD_REQUEST)?
+            .to_str()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if host.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !loopback_host_header(host) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+            if !loopback_origin(origin) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 fn strip(headers: &mut HeaderMap) {
@@ -112,13 +207,16 @@ where
         "expected HTTP upstream"
     );
     let client = pinned_client(&upstream)?;
+    let guard_auth = auth.clone();
     let state = Proxy {
         upstream,
         client,
         pipeline,
         auth,
     };
-    Ok(Router::new().fallback(move |request: Request| forward(state, request, send)))
+    Ok(Router::new()
+        .fallback(move |request: Request| forward(state, request, send))
+        .layer(middleware::from_fn_with_state(guard_auth, rebinding_guard)))
 }
 pub async fn run(
     listen: SocketAddr,
@@ -143,6 +241,7 @@ pub async fn run_with_authn(
     pipeline: Arc<dyn GatewayPipeline>,
     auth: Authn,
 ) -> anyhow::Result<()> {
+    ensure_listen_auth(listen, &auth)?;
     let app = router_with_authn(upstream, pipeline, auth)?;
     axum::serve(tokio::net::TcpListener::bind(listen).await?, app).await?;
     Ok(())
@@ -469,5 +568,155 @@ mod tests {
         assert!(token_matches("secret-token", "secret-token"));
         assert!(!token_matches("secret-token", "other-token"));
         assert!(!token_matches("short", "secret-token"));
+    }
+
+    fn test_gate() -> Gateway {
+        Gateway {
+            audit: None,
+            require_sandbox: false,
+            policy: PolicyEngine::from_yaml("version: 1\ntools: []").unwrap(),
+            approval: Box::new(AutoDenyGate),
+            observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
+            sessions: Default::default(),
+            otel: None,
+        }
+    }
+
+    fn stub_router(auth: Authn) -> Router {
+        router_with_sender(
+            "http://localhost/mcp".parse().unwrap(),
+            Arc::new(test_gate()),
+            auth,
+            |_| async { Ok(axum::http::Response::new("ok").into()) },
+        )
+        .unwrap()
+    }
+
+    async fn oneshot(
+        app: Router,
+        host: Option<&str>,
+        origin: Option<&str>,
+        auth: Option<&str>,
+    ) -> StatusCode {
+        use tower::ServiceExt;
+        let mut builder = Request::get("/mcp");
+        if let Some(host) = host {
+            builder = builder.header("host", host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        if let Some(token) = auth {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        app.oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[test]
+    fn loopback_host_and_origin_parsing() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8787",
+            "localhost",
+            "LocalHost:9",
+            "[::1]",
+            "[::1]:8787",
+        ] {
+            assert!(loopback_host_header(host), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:8787",
+            "127.0.0.2",
+            "localhost:0",
+            "localhost:abc",
+            "::1",
+            "[::1]evil",
+            "localhost:99999",
+        ] {
+            assert!(!loopback_host_header(host), "{host}");
+        }
+        assert!(loopback_origin("http://127.0.0.1:8787"));
+        assert!(loopback_origin("http://LocalHost"));
+        assert!(loopback_origin("https://[::1]"));
+        assert!(!loopback_origin("https://evil.example"));
+        assert!(!loopback_origin("null"));
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_without_auth_is_rejected() {
+        let listen: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let err = run_with_authn(
+            listen,
+            "http://127.0.0.1:9/mcp".parse().unwrap(),
+            Arc::new(test_gate()),
+            Authn::none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-loopback"),
+            "unexpected error: {err:#}"
+        );
+        assert!(ensure_listen_auth(listen, &Authn::none()).is_err());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_loopback_host_is_accepted() {
+        let app = stub_router(Authn::none());
+        assert_eq!(
+            oneshot(app.clone(), Some("127.0.0.1:8787"), None, None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            oneshot(
+                app.clone(),
+                Some("LocalHost"),
+                Some("http://localhost:8787"),
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            oneshot(app, Some("[::1]:8787"), Some("http://[::1]:8787"), None).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_spoofed_host_is_rejected() {
+        let status = oneshot(stub_router(Authn::none()), Some("evil.example"), None, None).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+            "{status}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_foreign_origin_is_rejected() {
+        assert_eq!(
+            oneshot(
+                stub_router(Authn::none()),
+                Some("127.0.0.1"),
+                Some("https://evil.example"),
+                None
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn authenticated_non_loopback_config_is_accepted() {
+        let listen: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        ensure_listen_auth(listen, &Authn::single(Zeroizing::new("secret".into()))).unwrap();
+        ensure_listen_auth("127.0.0.1:8787".parse().unwrap(), &Authn::none()).unwrap();
     }
 }
