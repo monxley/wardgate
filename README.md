@@ -38,12 +38,12 @@ cargo install --locked --path .
 Create a starter policy, then dry-run it before enforcing:
 
 ```sh
-wardgate init --preset cursor
+wardgate init --preset claude-desktop
 wardgate wrap --observe --policy policy.yaml -- your-mcp-server
 wardgate wrap --policy policy.yaml -- your-mcp-server
 ```
 
-Presets: `cursor`, `claude-desktop`, `filesystem`, `github`. `init` refuses to overwrite an existing `policy.yaml` unless you pass `--force`.
+Presets: `claude-desktop`, `filesystem`, `github`. `init` refuses to overwrite an existing `policy.yaml` unless you pass `--force`.
 
 Run the examples from the repository root. The stdio mock reply contains `hello [REDACTED:AWS]`:
 
@@ -229,26 +229,6 @@ wardgate wrap --preflight ./candidate-skill --policy policy.yaml -- your-mcp-ser
 
 This execs an installed `skill-gate scan <path> --json`. Wardgate does not bundle Python. A missing binary is an error. The skill-gate JSON report, including `findings`, is printed on stdout for `wardgate preflight` and on stderr for `wrap --preflight`. Exit `0` PASS, `10` WARN, `20` BLOCK and `2` scan error follow skill-gate 0.2.0. `wrap --preflight` refuses to spawn the child on `BLOCK`.
 
-## Cursor security audit skills
-
-This revision vendors 16 documentation-only security audit skills under [`.cursor/skills/`](.cursor/skills/). Each skill is Markdown, license and query material for defensive review. The tree contains 117 documentation files for Cursor.
-
-- `ai-llm-mcp-security-audit`
-- `deployment-hardening-review`
-- `differential-security-review`
-- `finding-verification-fp-check`
-- `gha-security-review`
-- `owasp-security-review`
-- `prelaunch-security-audit`
-- `rust-systems-memory-safety-review`
-- `secret-serialization-audit`
-- `security-code-review`
-- `sharp-edges-api-review`
-- `static-vulnerability-scan`
-- `supply-chain-release-review`
-- `threat-model`
-- `variant-analysis`
-- `web-protocol-auth-review`
 
 ## Signed audit
 

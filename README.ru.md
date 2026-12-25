@@ -38,12 +38,12 @@ cargo install --locked --path .
 Создайте стартовую политику и прогоните её в режиме наблюдения до включения enforcement:
 
 ```sh
-wardgate init --preset cursor
+wardgate init --preset claude-desktop
 wardgate wrap --observe --policy policy.yaml -- your-mcp-server
 wardgate wrap --policy policy.yaml -- your-mcp-server
 ```
 
-Пресеты: `cursor`, `claude-desktop`, `filesystem`, `github`. `init` отказывается перезаписывать существующий `policy.yaml`, пока не передан `--force`.
+Пресеты: `claude-desktop`, `filesystem`, `github`. `init` отказывается перезаписывать существующий `policy.yaml`, пока не передан `--force`.
 
 Примеры запускайте из корня репозитория. Ответ stdio-заглушки содержит `hello [REDACTED:AWS]`:
 
@@ -221,26 +221,6 @@ wardgate wrap --preflight ./candidate-skill --policy policy.yaml -- your-mcp-ser
 
 Команда запускает установленный `skill-gate scan <path> --json`. Wardgate не бандлит Python. Отсутствие бинарника — ошибка. JSON-отчёт skill-gate, включая `findings`, печатается в stdout для `wardgate preflight` и в stderr для `wrap --preflight`. Коды выхода `0` PASS, `10` WARN, `20` BLOCK и `2` ошибка сканирования соответствуют skill-gate 0.2.0. `wrap --preflight` не запускает дочерний процесс при `BLOCK`.
 
-## Навыки аудита безопасности для Cursor
-
-Эта ревизия включает 16 навыков аудита безопасности только из документации в [`.cursor/skills/`](.cursor/skills/). Каждый навык — Markdown, лицензии и query-файлы для защитного ревью. В дереве 117 файлов документации для Cursor.
-
-- `ai-llm-mcp-security-audit`
-- `deployment-hardening-review`
-- `differential-security-review`
-- `finding-verification-fp-check`
-- `gha-security-review`
-- `owasp-security-review`
-- `prelaunch-security-audit`
-- `rust-systems-memory-safety-review`
-- `secret-serialization-audit`
-- `security-code-review`
-- `sharp-edges-api-review`
-- `static-vulnerability-scan`
-- `supply-chain-release-review`
-- `threat-model`
-- `variant-analysis`
-- `web-protocol-auth-review`
 
 ## Подписанный аудит
 
