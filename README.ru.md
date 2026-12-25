@@ -10,6 +10,8 @@
 
 Wardgate прозрачно стоит между MCP-клиентами и локальными (`stdio`) или удалёнными (`Streamable HTTP / SSE`) MCP-серверами. Он применяет детерминированную YAML-политику к `tools/call` и `resources/read`, может изолировать локальные дочерние серверы через Linux `Landlock` + `seccomp-bpf`, блокирует или редактирует утечки секретов и каналы эксфильтрации, проверяет discovery `tools/list` и опционально результаты `tools/call`, связывает аудит ответов с исходным инструментом, поддерживает правила session taint, шлюзы подтверждения и поэтапный rollout в режиме observe, а каждое решение записывает в криптографически проверяемый **журнал аудита RFC 6962 BLAKE3 Merkle** с **подписанными checkpoint Ed25519** и опциональными доказательствами включения.
 
+v0.5.0 в этой ревизии добавляет контекстную Unicode-проверку многоязычного MCP-трафика, 16 навыков аудита безопасности только из документации в `.cursor/skills/`, `ed25519-dalek` 3.0.0 (`curve25519-dalek` 5.1.0, закрывает `RUSTSEC-2026-0620`), защиту HTTP bind вне loopback и проверки `Host` / чужого `Origin` для неаутентифицированного loopback. Политики v0.1–v0.4 остаются валидными. Это обновление документации не создаёт релизный тег.
+
 ```mermaid
 flowchart TD
     A["MCP-клиент / AI-агент"] -->|"stdio JSON-RPC или Streamable HTTP / SSE"| B["wardgate wrap / run"]
@@ -50,7 +52,7 @@ echo '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arg
   | wardgate wrap --policy examples/echo.yaml -- /bin/sh -c "$(cat tests/integration/mock.sh)"
 ```
 
-Для Streamable HTTP и SSE направьте прокси на уже запущенный upstream и подключите клиент к `http://127.0.0.1:8787/mcp`. Опциональный bearer-токен читается из окружения или файла и никогда не пишется в лог:
+Для Streamable HTTP и SSE направьте прокси на уже запущенный upstream и подключите клиент к `http://127.0.0.1:8787/mcp`. Адрес `--listen` по умолчанию — loopback. `wardgate run` отказывается слушать адрес вне loopback, пока не настроена bearer-аутентификация. Неаутентифицированные запросы должны передавать loopback-`Host` (`127.0.0.1`, `localhost` или `[::1]`, опциональный корректный порт; имена хостов без учёта регистра). Неаутентифицированный запрос с заданным `Origin`, который не является loopback-адресом `http`/`https`, отклоняется. Опциональный bearer-токен читается из окружения или файла и никогда не пишется в лог:
 
 ```sh
 wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
@@ -61,7 +63,7 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 ## Живая демонстрация (v0.4.1)
 
-Снято с опубликованного релизного бинарника `v0.4.1` (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) против локального тестового MCP-сервера `stdio` и настоящего `skill-gate` 0.2.0. Секреты в транскриптах синтетические; `AKIAIOSFODNN7EXAMPLE` — официальный пример ключа из документации AWS.
+Эти снимки сняты с опубликованного релизного бинарника `v0.4.1` (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) против локального тестового MCP-сервера `stdio` и настоящего `skill-gate` 0.2.0. Это по-прежнему последние снимки опубликованного релиза. Секреты в транскриптах синтетические; `AKIAIOSFODNN7EXAMPLE` — официальный пример ключа из документации AWS.
 
 ![Контрольные суммы релиза, findings skill-gate, baseline schema_version 2 и отказ output_drift](docs/assets/v0.4.1-01-preflight-and-drift.png)
 
@@ -179,6 +181,27 @@ wardgate wrap --preflight ./candidate-skill --policy policy.yaml -- your-mcp-ser
 
 Команда запускает установленный `skill-gate scan <path> --json`. Wardgate не бандлит Python. Отсутствие бинарника — ошибка. JSON-отчёт skill-gate, включая `findings`, печатается в stdout для `wardgate preflight` и в stderr для `wrap --preflight`. Коды выхода `0` PASS, `10` WARN, `20` BLOCK и `2` ошибка сканирования соответствуют skill-gate 0.2.0. `wrap --preflight` не запускает дочерний процесс при `BLOCK`.
 
+## Навыки аудита безопасности для Cursor
+
+Эта ревизия включает 16 навыков аудита безопасности только из документации в [`.cursor/skills/`](.cursor/skills/). Каждый навык — Markdown, лицензии и query-файлы для защитного ревью. В дереве 117 файлов документации для Cursor.
+
+- `ai-llm-mcp-security-audit`
+- `deployment-hardening-review`
+- `differential-security-review`
+- `finding-verification-fp-check`
+- `gha-security-review`
+- `owasp-security-review`
+- `prelaunch-security-audit`
+- `rust-systems-memory-safety-review`
+- `secret-serialization-audit`
+- `security-code-review`
+- `sharp-edges-api-review`
+- `static-vulnerability-scan`
+- `supply-chain-release-review`
+- `threat-model`
+- `variant-analysis`
+- `web-protocol-auth-review`
+
 ## Подписанный аудит
 
 Сгенерируйте ключи один раз на развёртывание. Держите закрытые ключи с режимом `0600` вне sandbox-грантов дочернего процесса. Эти флаги работают с обоими транспортами:
@@ -221,7 +244,7 @@ wardgate audit export --log audit.jsonl --format sarif
 - Чистое Merkle-дерево **RFC 6962 §2.1** (без цепочки `prev_root` в листьях и без дублирования нечётного узла — закрывает CVE-2012-2459), плюс доказательства включения и согласованности.
 - Доменно-разделённый `BLAKE3::derive_key` (`empty` / `leaf` / `node`) и каноническая сериализация **RFC 8785 (JCS)**.
 - `args_hash = hex(blake3::keyed_hash(&deployment_key, jcs(args)))`, чтобы нельзя было восстановить короткие пути или аргументы словарём.
-- Формат **Ed25519** C2SP `tlog-checkpoint` с обработкой ключей `0600`, `zeroize::Zeroizing` и монотонной проверкой `tree_size`.
+- Формат **Ed25519** C2SP `tlog-checkpoint` с обработкой ключей `0600`, `zeroize::Zeroizing` и монотонной проверкой `tree_size`. Эта ревизия подписывает через `ed25519-dalek` 3.0.0, который резолвит `curve25519-dalek` 5.1.0 и закрывает `RUSTSEC-2026-0620`.
 - Детерминированный сканер секретов (`aho-corasick` + `RegexSet`); энтропия Шеннона используется только как вторичный фильтр с порогами длины и контекста. Percent-, hex- и выбранные base64-полезные нагрузки декодируются до сопоставления.
 
 ## Бенчмарки
@@ -252,7 +275,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Проверка и ADR
 
-Локальный набор тестов (`cargo test`): **158/158 passed** (54 unit-теста, 87 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --features pq-preview` добавляет тест preview-подписанта (**159** с этой фичей).
+Локальный набор тестов (`cargo test --locked`): **164/164 passed** (60 unit-тестов, 87 сценариев attack-suite, 10 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` добавляет тест preview-подписанта (**165** с этой фичей).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
@@ -265,7 +288,7 @@ Architecture Decision Records:
 
 ## Безопасность и связка с Ciphra
 
-Держите шлюз единственным путём к серверу. Защитите HTTP-доступ и храните независимые checkpoint. Одного локального журнала недостаточно при полной компрометации хоста или ключа подписи. Границы угроз и порядок раскрытия уязвимостей — в [SECURITY.md](SECURITY.md).
+Держите шлюз единственным путём к серверу. Защитите HTTP-доступ и храните независимые checkpoint. `wardgate run` отказывается слушать адрес вне loopback без bearer-аутентификации. Неаутентифицированные loopback-запросы должны передавать loopback-`Host` и, если задан `Origin`, loopback-`Origin`. Одного локального журнала недостаточно при полной компрометации хоста или ключа подписи. Границы угроз и порядок раскрытия уязвимостей — в [SECURITY.md](SECURITY.md).
 
 [ADR 003](docs/adr/003-merkle-audit-log.md) фиксирует CLI доказательств v0.2, опциональные witness-квитанции и границу Ciphra / ML-DSA-65. [ADR 004](docs/adr/004-v0.3-operations-identity-witness.md) фиксирует reload политики, идентичность нескольких клиентов, пины схемы и собственный witness-сервер. [ADR 005](docs/adr/005-v0.4-response-integrity-taint-preflight.md) фиксирует корреляцию ответов, output drift, session taint, preflight skill-gate и кворум witness. [ADR 006](docs/adr/006-v0.5-contextual-unicode.md) фиксирует контекстную Unicode-проверку и многоязычный корпус. Продакшен-checkpoint остаются Ed25519. `wardgate ciphra-bridge` выпускает запись перехода; постквантовую подпись он не выполняет. Опциональный `--admin-listen` отдаёт `/healthz`, `/readyz` и `/metrics` отдельно от proxy-слушателя.
 
@@ -275,6 +298,7 @@ Architecture Decision Records:
 - **[Ciphra](https://github.com/monxley/Ciphra)** — постквантовая зашифрованная база данных на Rust (`RND`/`DET`/`OPE`, `ML-KEM`/`ML-DSA`/`SLH-DSA`, Merkle-аудит поверх RocksDB).
 - **[Shoal](https://github.com/monxley/shoal)** — постквантовый анонимный мессенджер (`PQXDH`, `ML-KEM-768`, Double Ratchet, stealth-адресация, onion/Loopix-маршрутизация).
 - **[skill-gate](https://github.com/monxley/skill-gate)** — статический preflight-сканер сторонних agent skills. Wardgate может вызвать его до wrap; runtime-зависимостью он не является.
+- **[wardmem](https://github.com/monxley/wardmem)** — локальный MCP-сервер общей памяти для AI-агентов с упором на безопасность.
 
 ## Лицензия
 
