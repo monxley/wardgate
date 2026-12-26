@@ -1,5 +1,6 @@
 use anyhow::Result;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Signature algorithms understood by this build.
 /// `MlDsa65` is reserved so receipts and checkpoints can name the future suite
@@ -43,6 +44,22 @@ pub struct Ed25519Signer {
     key: SigningKey,
 }
 
+impl Zeroize for Ed25519Signer {
+    fn zeroize(&mut self) {
+        let wiped = SigningKey::from_bytes(&[0u8; 32]);
+        let previous = std::mem::replace(&mut self.key, wiped);
+        drop(previous);
+    }
+}
+
+impl Drop for Ed25519Signer {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Ed25519Signer {}
+
 impl Ed25519Signer {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self {
@@ -63,8 +80,10 @@ impl CheckpointSigner for Ed25519Signer {
     }
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
         let sig = Signature::from_slice(signature)?;
-        self.key.verifying_key().verify(message, &sig)?;
-        Ok(())
+        self.key
+            .verifying_key()
+            .verify_strict(message, &sig)
+            .map_err(Into::into)
     }
 }
 
@@ -87,8 +106,7 @@ impl CheckpointSigner for Ed25519Verifier {
     }
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
         let sig = Signature::from_slice(signature)?;
-        self.key.verify(message, &sig)?;
-        Ok(())
+        self.key.verify_strict(message, &sig).map_err(Into::into)
     }
 }
 

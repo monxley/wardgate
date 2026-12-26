@@ -56,7 +56,10 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
     let (program, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("missing command"))?;
-    let mut cmd = Command::new(program);
+    crate::sandbox::reject_world_writable_path_env()?;
+    let resolved = crate::sandbox::resolve_program(program)?;
+    pipeline.verify_child_binary(&resolved)?;
+    let mut cmd = Command::new(&resolved);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

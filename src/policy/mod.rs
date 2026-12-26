@@ -1,3 +1,4 @@
+pub mod arg_schema;
 pub mod diff;
 pub mod engine;
 pub mod path;

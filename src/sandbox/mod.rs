@@ -1,4 +1,11 @@
 use crate::policy::schema::Sandbox;
+use anyhow::Context;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 use tokio::process::Command;
 #[cfg(target_os = "linux")]
 mod landlock;
@@ -23,34 +30,107 @@ pub fn isolate_network(config: &Sandbox, network_granted: bool) -> bool {
     config.wants_isolation() && !network_granted
 }
 
-fn sensitive(name: &str) -> bool {
+const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TZ", "TMPDIR"];
+const ENV_BLOCKLIST: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "BASH_ENV",
+    "ENV",
+    "PERL5OPT",
+    "RUBYOPT",
+];
+
+pub fn blocked_env_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "API_KEY",
-    ]
-    .iter()
-    .any(|s| n == *s || n.ends_with(&format!("_{s}")))
-        || [
-            "AWS_",
-            "OPENAI_",
-            "ANTHROPIC_",
-            "GITHUB_",
-            "GH_",
-            "SLACK_",
-            "STRIPE_",
-        ]
+    ENV_BLOCKLIST.iter().any(|blocked| n == *blocked)
+}
+
+fn allowed_env_name(name: &str, passthrough: &[String]) -> bool {
+    if blocked_env_name(name) {
+        return false;
+    }
+    ENV_ALLOWLIST
         .iter()
-        .any(|s| n.starts_with(s))
-        || matches!(
-            n.as_str(),
-            "DATABASE_URL" | "CONNECTION_STRING" | "PRIVATE_KEY"
-        )
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        || passthrough.iter().any(|allowed| allowed == name)
+}
+
+pub fn path_is_world_writable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o002 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn reject_world_writable_path_env() -> anyhow::Result<()> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Ok(());
+    };
+    for entry in std::env::split_paths(&path) {
+        if entry.as_os_str().is_empty() {
+            anyhow::bail!("PATH contains an empty entry");
+        }
+        if path_is_world_writable(&entry) {
+            tracing::warn!(
+                path = %entry.display(),
+                "ignoring world-writable PATH entry"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
+    let raw = PathBuf::from(program);
+    if raw.components().count() > 1 || raw.is_absolute() {
+        if let Some(parent) = raw.parent() {
+            anyhow::ensure!(
+                !path_is_world_writable(parent),
+                "refusing to spawn from world-writable directory {}",
+                parent.display()
+            );
+        }
+        return Ok(raw);
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        anyhow::bail!("PATH is unset; cannot resolve {}", raw.display());
+    };
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() || path_is_world_writable(&dir) {
+            continue;
+        }
+        let candidate = dir.join(&raw);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "could not resolve {} on a non-world-writable PATH entry",
+        raw.display()
+    )
+}
+
+pub fn verify_binary_sha256(program: &Path, expected: &str) -> anyhow::Result<()> {
+    let bytes = fs::read(program).with_context(|| format!("read {}", program.display()))?;
+    let got = hex::encode(Sha256::digest(&bytes));
+    anyhow::ensure!(
+        got.eq_ignore_ascii_case(expected),
+        "binary_sha256 mismatch for {}",
+        program.display()
+    );
+    Ok(())
 }
 pub fn landlock_abi() -> Option<i64> {
     #[cfg(target_os = "linux")]
@@ -94,8 +174,11 @@ pub fn configure_with_network(
     required: bool,
     network_granted: bool,
 ) -> anyhow::Result<()> {
-    cmd.env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| !sensitive(&k.to_string_lossy())));
+    cmd.env_clear().envs(
+        std::env::vars_os()
+            .filter(|(k, _)| allowed_env_name(&k.to_string_lossy(), &config.env_passthrough)),
+    );
+    harden_child(cmd);
     let isolate = isolate_network(config, network_granted);
     #[cfg(not(target_os = "linux"))]
     {
@@ -219,4 +302,48 @@ pub fn configure_with_network(
         }
     }
     Ok(())
+}
+
+fn harden_child(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            cmd.pre_exec(|| {
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                let mut fd = 3;
+                while fd < 256 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                    fd += 1;
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_drops_injection_and_secrets() {
+        assert!(allowed_env_name("PATH", &[]));
+        assert!(allowed_env_name("HOME", &[]));
+        assert!(allowed_env_name("SAFE", &["SAFE".into()]));
+        assert!(!allowed_env_name("SAFE", &[]));
+        assert!(!allowed_env_name("LD_PRELOAD", &["LD_PRELOAD".into()]));
+        assert!(!allowed_env_name("NODE_OPTIONS", &["NODE_OPTIONS".into()]));
+        assert!(!allowed_env_name("AWS_SECRET_ACCESS_KEY", &[]));
+        assert!(blocked_env_name("PYTHONPATH"));
+        assert!(blocked_env_name("BASH_ENV"));
+        assert!(blocked_env_name("LD_LIBRARY_PATH"));
+    }
 }

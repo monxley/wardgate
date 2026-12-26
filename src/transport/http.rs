@@ -10,11 +10,15 @@ use axum::{
 };
 use futures_util::StreamExt;
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
+    time::Duration,
 };
 use url::Url;
 use zeroize::Zeroizing;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Proxy {
@@ -34,16 +38,106 @@ pub fn token_matches(provided: &str, expected: &str) -> bool {
         == 0
 }
 
+/// True for addresses that must never be reached through DNS rebinding.
+pub fn blocked_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_unspecified()
+                || v.octets()[0] == 0
+                || matches!(v.octets(), [100, 64..=127, _, _] | [198, 18..=19, _, _])
+                || v.octets() == [169, 254, 169, 254]
+        }
+        IpAddr::V6(v) => {
+            if let Some(mapped) = v.to_ipv4_mapped().or_else(|| v.to_ipv4()) {
+                return blocked_upstream_ip(IpAddr::V4(mapped));
+            }
+            v.is_loopback()
+                || v.is_multicast()
+                || v.is_unspecified()
+                || v.segments()[0] & 0xfe00 == 0xfc00
+                || v.segments()[0] & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+fn loopback_upstream_host(host: &str) -> bool {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || mapped_loopback(ip))
+}
+
+fn mapped_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v) => v
+            .to_ipv4_mapped()
+            .or_else(|| v.to_ipv4())
+            .is_some_and(|v4| v4.is_loopback()),
+        IpAddr::V4(_) => false,
+    }
+}
+
+fn metadata_or_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_link_local() || v.octets() == [169, 254, 169, 254],
+        IpAddr::V6(v) => {
+            if let Some(mapped) = v.to_ipv4_mapped().or_else(|| v.to_ipv4()) {
+                return metadata_or_link_local(IpAddr::V4(mapped));
+            }
+            v.segments()[0] & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+/// Classify a resolved upstream address.
+/// Explicit loopback hosts (`127.0.0.1`, `::1`, `localhost`) stay reachable so a
+/// local MCP server can be proxied. DNS names that resolve to private, loopback,
+/// link-local or metadata addresses are rejected.
+pub fn reject_upstream_addr(host: &str, ip: IpAddr) -> bool {
+    if metadata_or_link_local(ip) || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if loopback_upstream_host(host) {
+        return !(ip.is_loopback() || mapped_loopback(ip));
+    }
+    let literal = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .is_ok();
+    if literal {
+        // Operator named a literal address. Still block metadata/link-local above.
+        return false;
+    }
+    blocked_upstream_ip(ip)
+}
+
 fn pinned_client(upstream: &Url) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
     if let Some(host) = upstream.host_str() {
-        if host.parse::<std::net::IpAddr>().is_err() {
-            let port = upstream.port_or_known_default().unwrap_or(80);
-            let addr = (host, port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("upstream DNS lookup returned no addresses"))?;
-            builder = builder.resolve(host, addr);
+        let port = upstream.port_or_known_default().unwrap_or(80);
+        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+        anyhow::ensure!(
+            !addrs.is_empty(),
+            "upstream DNS lookup returned no addresses"
+        );
+        for addr in &addrs {
+            anyhow::ensure!(
+                !reject_upstream_addr(host, addr.ip()),
+                "upstream address {} is blocked (private, loopback, link-local, metadata or rebinding)",
+                addr.ip()
+            );
+        }
+        if host.parse::<IpAddr>().is_err() {
+            builder = builder.resolve(host, addrs[0]);
         }
     }
     Ok(builder.build()?)
@@ -718,5 +812,40 @@ mod tests {
         let listen: SocketAddr = "0.0.0.0:8787".parse().unwrap();
         ensure_listen_auth(listen, &Authn::single(Zeroizing::new("secret".into()))).unwrap();
         ensure_listen_auth("127.0.0.1:8787".parse().unwrap(), &Authn::none()).unwrap();
+    }
+
+    #[test]
+    fn pinned_client_blocks_rebinding_and_metadata() {
+        assert!(blocked_upstream_ip("127.0.0.1".parse().unwrap()));
+        assert!(blocked_upstream_ip("10.0.0.1".parse().unwrap()));
+        assert!(blocked_upstream_ip("172.16.0.1".parse().unwrap()));
+        assert!(blocked_upstream_ip("192.168.1.1".parse().unwrap()));
+        assert!(blocked_upstream_ip("169.254.169.254".parse().unwrap()));
+        assert!(blocked_upstream_ip("::1".parse().unwrap()));
+        assert!(blocked_upstream_ip("fc00::1".parse().unwrap()));
+        assert!(blocked_upstream_ip("fe80::1".parse().unwrap()));
+        assert!(blocked_upstream_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(reject_upstream_addr(
+            "evil.example",
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(reject_upstream_addr(
+            "evil.example",
+            "10.1.2.3".parse().unwrap()
+        ));
+        assert!(reject_upstream_addr(
+            "metadata.google.internal",
+            "169.254.169.254".parse().unwrap()
+        ));
+        assert!(!reject_upstream_addr(
+            "127.0.0.1",
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(!reject_upstream_addr(
+            "localhost",
+            "127.0.0.1".parse().unwrap()
+        ));
+        assert!(pinned_client(&"http://169.254.169.254/mcp".parse().unwrap()).is_err());
+        assert!(pinned_client(&"http://127.0.0.1:9/mcp".parse().unwrap()).is_ok());
     }
 }

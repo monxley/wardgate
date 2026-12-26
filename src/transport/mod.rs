@@ -47,7 +47,11 @@ pub trait GatewayPipeline: Send + Sync {
         _tool: &str,
     ) {
     }
+    fn tools_changed(&self, _session: Option<&str>) {}
     fn configure_child(&self, _command: &mut tokio::process::Command) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn verify_child_binary(&self, _program: &Path) -> anyhow::Result<()> {
         Ok(())
     }
     fn response_in(&self, bytes: Vec<u8>, _session: Option<&str>) -> anyhow::Result<Vec<u8>> {
@@ -231,6 +235,9 @@ impl GatewayPipeline for Gateway {
     ) {
         self.sessions.remember(session, client_id, id, tool);
     }
+    fn tools_changed(&self, session: Option<&str>) {
+        self.sessions.clear_pin(session);
+    }
     fn bind_client(&self, auth: &AuthMatch) {
         if !auth.client_id.is_empty() {
             self.policy.ensure_client(&auth.client_id, auth.max_calls);
@@ -322,6 +329,70 @@ impl GatewayPipeline for Gateway {
             action = Action::Deny;
             rule = "skill_lock".into();
         }
+        if action != Action::Deny && self.policy.pin_tools_enabled() {
+            match self.sessions.pin(call.session.as_deref()) {
+                None => {
+                    action = Action::Deny;
+                    rule = "tools_pin_missing".into();
+                }
+                Some(pin) => {
+                    if self.policy.defaults().enforce_input_schema {
+                        if let Some(schema) = pin.schemas.get(&request.tool) {
+                            if crate::policy::arg_schema::validate(schema, &request.arguments)
+                                .is_err()
+                            {
+                                action = Action::Deny;
+                                rule = "input_schema".into();
+                            }
+                        } else {
+                            action = Action::Deny;
+                            rule = "input_schema".into();
+                        }
+                    }
+                }
+            }
+        } else if action != Action::Deny && self.policy.defaults().enforce_input_schema {
+            if let Some(pin) = self.sessions.pin(call.session.as_deref()) {
+                if let Some(schema) = pin.schemas.get(&request.tool) {
+                    if crate::policy::arg_schema::validate(schema, &request.arguments).is_err() {
+                        action = Action::Deny;
+                        rule = "input_schema".into();
+                    }
+                }
+            }
+        }
+        if action != Action::Deny && self.policy.defaults().ifc {
+            let (inferred, inferred_sink) = crate::ifc::infer_from_tool(&request.tool);
+            let rule_cfg = self.policy.tool_rule(&request.tool);
+            let sink = rule_cfg.as_ref().is_some_and(|r| r.external_sink) || inferred_sink;
+            let mut label = inferred;
+            if let Some(cfg) = &rule_cfg {
+                label.confidentiality =
+                    crate::ifc::parse_confidentiality(cfg.confidentiality.as_deref());
+                label.integrity = crate::ifc::parse_integrity(cfg.integrity.as_deref());
+            }
+            self.sessions.join_label(call.session.as_deref(), label);
+            let joined = self.sessions.label(call.session.as_deref());
+            let leaked = session::joined_strings(&request.arguments);
+            if sink
+                && (joined.secret_untrusted()
+                    || self
+                        .sessions
+                        .sees_tainted_value(call.session.as_deref(), &leaked))
+            {
+                action = Action::RequireApproval;
+                rule = "ifc_secret_untrusted_sink".into();
+            }
+        }
+        if action != Action::Deny
+            && self.policy.check_cusum(
+                call.session.as_deref(),
+                request.arguments.to_string().len() as f64,
+            )
+        {
+            action = Action::RequireApproval;
+            rule = "cusum".into();
+        }
         if action != Action::Deny {
             if let Some(trip) = self
                 .policy
@@ -378,7 +449,19 @@ impl GatewayPipeline for Gateway {
             Action::Allow => true,
             Action::Deny => false,
             Action::RequireApproval => {
-                record("require_approval") && self.approval.approve(request).await
+                let schema_hash = self
+                    .sessions
+                    .pin(call.session.as_deref())
+                    .and_then(|pin| pin.hashes.get(&request.tool).cloned())
+                    .unwrap_or_default();
+                let bound = crate::approval::bind_challenge(
+                    request.clone(),
+                    &self.policy.policy_hash(),
+                    "wardgate",
+                    &schema_hash,
+                    std::time::Duration::from_secs(30),
+                );
+                record("require_approval") && self.approval.approve(&bound).await
             }
         };
         let decision = if allowed {
@@ -403,6 +486,12 @@ impl GatewayPipeline for Gateway {
             self.require_sandbox,
             self.policy.network_granted(),
         )
+    }
+    fn verify_child_binary(&self, program: &Path) -> anyhow::Result<()> {
+        if let Some(expected) = self.policy.sandbox().binary_sha256.as_deref() {
+            sandbox::verify_binary_sha256(program, expected)?;
+        }
+        Ok(())
     }
     fn response(&self, bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
         self.response_in(bytes, None)
@@ -459,6 +548,84 @@ impl GatewayPipeline for Gateway {
         } else {
             overlap
         };
+        if self
+            .policy
+            .with_defaults(|d| d.sanitize_output || d.max_response_bytes.is_some())
+        {
+            let (max_bytes, allow) = self
+                .policy
+                .with_defaults(|d| (d.max_response_bytes, d.markdown_allow.clone()));
+            match inspect::sanitize::sanitize_bytes(&data, max_bytes, &allow) {
+                Ok(cleaned) => data = cleaned,
+                Err(_) => {
+                    return Err(anyhow::anyhow!("response sanitizer rejected payload"));
+                }
+            }
+        }
+        if let Ok(value) = serde_json::from_slice::<Value>(&data) {
+            if let Ok(tools) = inspect::tools_from_list(&value) {
+                let pin = crate::scaffold::pin_from_tools(&tools);
+                let mut schemas = std::collections::HashMap::new();
+                let mut hashes = std::collections::HashMap::new();
+                for tool in &tools {
+                    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                        hashes.insert(name.to_owned(), crate::scaffold::schema_hash(tool));
+                        if let Some(schema) =
+                            tool.get("inputSchema").or_else(|| tool.get("input_schema"))
+                        {
+                            schemas.insert(name.to_owned(), schema.clone());
+                        }
+                    }
+                }
+                if let Some(path) = pin_path_from_policy(&self.policy) {
+                    if inspect::verify_pin_file(Path::new(&path), &value).is_err()
+                        && self.policy.pin_tools_enabled()
+                        && !observe
+                    {
+                        data = serde_json::to_vec(&jsonrpc::error(
+                            value.get("id").cloned().unwrap_or(Value::Null),
+                            -32001,
+                            "Denied by wardgate",
+                        ))?;
+                    }
+                } else if let Some(previous) = self.sessions.pin(session) {
+                    if self.policy.pin_tools_enabled()
+                        && previous.merkle_root != pin.tools_merkle_root
+                        && !observe
+                    {
+                        data = serde_json::to_vec(&jsonrpc::error(
+                            value.get("id").cloned().unwrap_or(Value::Null),
+                            -32001,
+                            "Denied by wardgate",
+                        ))?;
+                    }
+                }
+                self.sessions.store_pin(
+                    session,
+                    session::PinnedTools {
+                        merkle_root: pin.tools_merkle_root,
+                        schemas,
+                        hashes,
+                    },
+                );
+            }
+            if self.policy.defaults().ifc {
+                let text = String::from_utf8_lossy(&data);
+                if scanner::response_with_overlap_cfg(data.clone(), overlap, &self.policy.secrets())
+                    .map(|(_, n)| n > 0)
+                    .unwrap_or(false)
+                {
+                    self.sessions.join_label(
+                        session,
+                        crate::ifc::Label {
+                            confidentiality: crate::ifc::Confidentiality::Secret,
+                            integrity: crate::ifc::Integrity::Trusted,
+                        },
+                    );
+                    self.sessions.remember_value(session, &text);
+                }
+            }
+        }
         if redact || observe || cross_call {
             let (filtered, count) = self.policy.with_secrets(|secrets| {
                 scanner::response_with_overlap_cfg(data.clone(), overlap, secrets)
@@ -652,6 +819,11 @@ pub async fn process_as(
     match jsonrpc::inspect(&message) {
         Err(e) => Disposition::Reply(e),
         Ok(None) => {
+            if message.get("method").and_then(Value::as_str)
+                == Some("notifications/tools/list_changed")
+            {
+                pipeline.tools_changed(session);
+            }
             remember_passthrough(pipeline, &message, session, client_id);
             Disposition::Forward(message.to_string().into_bytes())
         }
@@ -671,6 +843,10 @@ pub async fn process_as(
         }
     }
 }
+fn pin_path_from_policy(policy: &PolicyEngine) -> Option<String> {
+    policy.with_defaults(|d| d.tools_list_pin.clone())
+}
+
 fn remember_passthrough(
     pipeline: &dyn GatewayPipeline,
     message: &Value,

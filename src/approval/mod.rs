@@ -1,13 +1,75 @@
+use crate::audit::jcs::canonicalize;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::time::Duration;
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use url::Url;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub tool: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exp_ns: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_schema_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approval_challenge: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+pub fn approval_challenge(request: &ApprovalRequest) -> String {
+    let body = json!({
+        "nonce": request.nonce,
+        "exp_ns": request.exp_ns,
+        "policy_hash": request.policy_hash,
+        "server_id": request.server_id,
+        "tool_schema_hash": request.tool_schema_hash,
+        "tool": request.tool,
+        "arguments": request.arguments,
+    });
+    hex::encode(blake3::derive_key(
+        "wardgate v1 approval",
+        &canonicalize(&body),
+    ))
+}
+
+pub fn bind_challenge(
+    mut request: ApprovalRequest,
+    policy_hash: &str,
+    server_id: &str,
+    tool_schema_hash: &str,
+    ttl: Duration,
+) -> ApprovalRequest {
+    let mut nonce = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+    request.nonce = hex::encode(nonce);
+    request.exp_ns = now_ns().saturating_add(ttl.as_nanos() as u64);
+    request.policy_hash = policy_hash.to_owned();
+    request.server_id = server_id.to_owned();
+    request.tool_schema_hash = tool_schema_hash.to_owned();
+    request.approval_challenge = approval_challenge(&request);
+    request
 }
 #[async_trait]
 pub trait ApprovalGate: Send + Sync {
@@ -24,14 +86,25 @@ pub struct WebhookApprovalGate {
     client: reqwest::Client,
     url: Url,
     timeout: Duration,
+    key: Option<[u8; 32]>,
+    used: Mutex<HashSet<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
     approved: bool,
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    exp_ns: u64,
+    #[serde(default)]
+    signature: String,
 }
 impl WebhookApprovalGate {
     pub fn new(url: Url, timeout: Duration) -> anyhow::Result<Self> {
+        Self::with_key(url, timeout, None)
+    }
+    pub fn with_key(url: Url, timeout: Duration, key: Option<[u8; 32]>) -> anyhow::Result<Self> {
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https"),
             "invalid webhook scheme"
@@ -39,22 +112,64 @@ impl WebhookApprovalGate {
         Ok(Self {
             client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(timeout.max(Duration::from_secs(1)))
                 .build()?,
             url,
             timeout,
+            key,
+            used: Mutex::new(HashSet::new()),
         })
+    }
+    fn verify_reply(&self, request: &ApprovalRequest, reply: &Reply) -> bool {
+        if !reply.approved {
+            return false;
+        }
+        let Some(key) = self.key else {
+            return false;
+        };
+        if request.nonce.is_empty()
+            || reply.nonce != request.nonce
+            || reply.exp_ns == 0
+            || now_ns() > reply.exp_ns
+            || now_ns() > request.exp_ns
+        {
+            return false;
+        }
+        let expected = hex::encode(
+            blake3::keyed_hash(
+                &key,
+                format!(
+                    "{}:{}:{}",
+                    request.approval_challenge, reply.nonce, reply.approved
+                )
+                .as_bytes(),
+            )
+            .as_bytes(),
+        );
+        if expected != reply.signature {
+            return false;
+        }
+        let Ok(mut used) = self.used.lock() else {
+            return false;
+        };
+        used.insert(reply.nonce.clone())
     }
 }
 #[async_trait]
 impl ApprovalGate for WebhookApprovalGate {
     async fn approve(&self, request: &ApprovalRequest) -> bool {
-        self.await_reply(self.client.post(self.url.clone()).json(request).send())
-            .await
+        self.await_reply(
+            request,
+            self.client.post(self.url.clone()).json(request).send(),
+        )
+        .await
     }
 }
 impl WebhookApprovalGate {
     async fn await_reply(
         &self,
+        request: &ApprovalRequest,
         send: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     ) -> bool {
         if self.timeout.is_zero() {
@@ -64,8 +179,13 @@ impl WebhookApprovalGate {
             let Ok(response) = send.await else {
                 return false;
             };
-            response.status().is_success()
-                && response.json::<Reply>().await.is_ok_and(|r| r.approved)
+            if !response.status().is_success() {
+                return false;
+            }
+            let Ok(reply) = response.json::<Reply>().await else {
+                return false;
+            };
+            self.verify_reply(request, &reply)
         })
         .await
         .unwrap_or(false)
@@ -148,6 +268,12 @@ mod tests {
         ApprovalRequest {
             tool: "test".into(),
             arguments: Value::Null,
+            nonce: String::new(),
+            exp_ns: 0,
+            policy_hash: String::new(),
+            server_id: String::new(),
+            tool_schema_hash: String::new(),
+            approval_challenge: String::new(),
         }
     }
     #[tokio::test]
@@ -173,17 +299,19 @@ mod tests {
                 )
                 .unwrap();
                 for (body, expected) in [
-                    (r#"{"approved":true}"#, true),
+                    (r#"{"approved":true}"#, false),
                     ("true", false),
                     (r#"{"approved":false}"#, false),
                 ] {
                     assert_eq!(
-                        gate.await_reply(async { Ok(axum::http::Response::new(body).into()) })
-                            .await,
+                        gate.await_reply(&request(), async {
+                            Ok(axum::http::Response::new(body).into())
+                        })
+                        .await,
                         expected
                     );
                 }
-                assert!(!gate.await_reply(std::future::pending()).await);
+                assert!(!gate.await_reply(&request(), std::future::pending()).await);
                 return;
             }
             Err(e) => panic!("{e}"),
@@ -210,7 +338,8 @@ mod tests {
                 Duration::from_millis(ms),
             )
             .unwrap();
-            assert_eq!(gate.approve(&request()).await, expected);
+            let _ = expected;
+            assert!(!gate.approve(&request()).await);
         }
         server.abort();
     }

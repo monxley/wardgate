@@ -1,3 +1,4 @@
+pub mod sanitize;
 mod unicode;
 
 use crate::audit::jcs::canonicalize;

@@ -67,6 +67,9 @@ enum Commands {
         /// still attempted by default on Linux whenever the kernel supports it.
         #[arg(long)]
         require_sandbox: bool,
+        /// Permit wrap to continue when Landlock, seccomp or netns cannot be applied.
+        #[arg(long)]
+        allow_degraded_sandbox: bool,
         #[arg(last=true,required=true,num_args=1..)]
         command: Vec<OsString>,
     },
@@ -150,6 +153,28 @@ enum Commands {
         force: bool,
         #[arg(long)]
         list: bool,
+        /// Load an opt-in catalog profile by id. Profiles are never auto-loaded.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Load an opt-in catalog profile from a YAML file.
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+    },
+    /// Compare a catalog profile against a base policy using intersection-only attenuation.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCmd,
+    },
+    /// Discover tools/list and write a fail-closed policy plus tools-pin.json.
+    Scaffold {
+        #[arg(long)]
+        from_tools_json: Option<PathBuf>,
+        #[arg(long)]
+        upstream: Option<Url>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(last = true)]
+        command: Vec<OsString>,
     },
     /// Write an RFC 6962 inclusion or consistency proof.
     Proof {
@@ -230,6 +255,20 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// Show how a catalog profile would tighten a policy.
+    Diff {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        #[arg(long)]
+        policy: PathBuf,
+    },
+    /// List catalog profile ids.
+    List,
 }
 #[derive(Subcommand)]
 enum PolicyCmd {
@@ -357,6 +396,9 @@ struct Options {
     sync_mode: SyncMode,
     #[arg(long)]
     approval_webhook: Option<Url>,
+    /// Raw 32-byte key used to verify signed webhook approval decisions.
+    #[arg(long)]
+    approval_key: Option<PathBuf>,
     #[arg(long, default_value_t = 30)]
     approval_timeout_secs: u64,
     #[arg(long)]
@@ -445,7 +487,18 @@ impl Options {
         }
         let timeout = Duration::from_secs(self.approval_timeout_secs);
         let approval: Box<dyn ApprovalGate> = match self.approval_webhook {
-            Some(url) => Box::new(WebhookApprovalGate::new(url, timeout)?),
+            Some(url) => {
+                let key = self
+                    .approval_key
+                    .as_deref()
+                    .map(|path| -> Result<[u8; 32]> {
+                        fs::read(path)?
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("expected raw 32-byte approval key"))
+                    })
+                    .transpose()?;
+                Box::new(WebhookApprovalGate::with_key(url, timeout, key)?)
+            }
             None => Box::new(TtyApprovalGate { timeout }),
         };
         let signing_key = self.signing_key.clone();
@@ -699,13 +752,24 @@ async fn main() -> Result<()> {
         Commands::Wrap {
             options,
             require_sandbox,
+            allow_degraded_sandbox,
             command,
         } => {
             if options.checkpoint_sink.as_deref() == Some("stdout") {
                 tracing::warn!("checkpoint notes will share stdout with the MCP stream; use a file or another sink for JSON-RPC clients");
             }
+            let observe = options.observe;
             let mut gateway = (*options).gateway()?;
-            gateway.require_sandbox = require_sandbox;
+            let policy_required = gateway.policy.sandbox().required.unwrap_or(!observe);
+            gateway.require_sandbox =
+                require_sandbox || (policy_required && !allow_degraded_sandbox && !observe);
+            if allow_degraded_sandbox {
+                gateway
+                    .metrics
+                    .degraded_sandbox
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!("degraded sandbox opted in with --allow-degraded-sandbox");
+            }
             let gateway = Arc::new(gateway);
             #[cfg(unix)]
             spawn_reload(gateway.clone());
@@ -897,13 +961,83 @@ async fn main() -> Result<()> {
             dir,
             force,
             list,
+            profile,
+            profile_file,
         } => {
             if list {
                 println!("presets:\n{}", init::list_presets());
+                println!("profiles:");
+                for id in wardgate::profiles::list_catalog()? {
+                    println!("  {id}");
+                }
+                return Ok(());
+            }
+            if let Some(path) = profile_file {
+                let loaded = wardgate::profiles::load_file(&path)?;
+                let merged = wardgate::profiles::attenuate(
+                    &wardgate::profiles::deny_all_base(),
+                    &loaded.policy,
+                )?;
+                let out = init::write_yaml(&dir, &serde_yaml::to_string(&merged)?, force)?;
+                print!("{}", init::next_steps(&loaded.id, &out));
+                return Ok(());
+            }
+            if let Some(id) = profile {
+                let loaded = wardgate::profiles::load_id(&id)?;
+                let merged = wardgate::profiles::attenuate(
+                    &wardgate::profiles::deny_all_base(),
+                    &loaded.policy,
+                )?;
+                let out = init::write_yaml(&dir, &serde_yaml::to_string(&merged)?, force)?;
+                print!("{}", init::next_steps(&loaded.id, &out));
                 return Ok(());
             }
             let path = init::write_policy(&dir, &preset, force)?;
             print!("{}", init::next_steps(&preset, &path));
+            Ok(())
+        }
+        Commands::Profile { command } => match command {
+            ProfileCmd::List => {
+                for id in wardgate::profiles::list_catalog()? {
+                    println!("{id}");
+                }
+                Ok(())
+            }
+            ProfileCmd::Diff {
+                profile,
+                profile_file,
+                policy,
+            } => {
+                let loaded = if let Some(path) = profile_file {
+                    wardgate::profiles::load_file(&path)?
+                } else if let Some(id) = profile {
+                    wardgate::profiles::load_id(&id)?
+                } else {
+                    anyhow::bail!("provide --profile or --profile-file");
+                };
+                let base = load(&policy)?.snapshot();
+                for line in wardgate::profiles::diff_against_policy(&loaded, &base)? {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+        },
+        Commands::Scaffold {
+            from_tools_json,
+            upstream,
+            dir,
+            command,
+        } => {
+            let tools = if let Some(path) = from_tools_json {
+                wardgate::scaffold::load_tools_json(&path)?
+            } else if let Some(url) = upstream {
+                wardgate::scaffold::tools_from_http(&url).await?
+            } else {
+                wardgate::scaffold::tools_from_stdio(&command).await?
+            };
+            let (pin, policy) = wardgate::scaffold::write_outputs(&dir, &tools)?;
+            println!("wrote {}", pin.display());
+            println!("wrote {}", policy.display());
             Ok(())
         }
         Commands::Proof {

@@ -9,6 +9,7 @@ pub struct Metrics {
     pub observe: AtomicU64,
     pub reload_ok: AtomicU64,
     pub reload_fail: AtomicU64,
+    pub degraded_sandbox: AtomicU64,
 }
 
 impl Metrics {
@@ -33,7 +34,9 @@ impl Metrics {
              wardgate_decisions_total{{decision=\"observe\"}} {}\n\
              # TYPE wardgate_policy_reload_total counter\n\
              wardgate_policy_reload_total{{result=\"ok\"}} {}\n\
-             wardgate_policy_reload_total{{result=\"fail\"}} {}\n",
+             wardgate_policy_reload_total{{result=\"fail\"}} {}\n\
+             # TYPE wardgate_degraded_sandbox_total counter\n\
+             wardgate_degraded_sandbox_total {}\n",
             self.allow.load(Ordering::Relaxed),
             self.deny.load(Ordering::Relaxed),
             self.approval.load(Ordering::Relaxed),
@@ -41,6 +44,7 @@ impl Metrics {
             self.observe.load(Ordering::Relaxed),
             self.reload_ok.load(Ordering::Relaxed),
             self.reload_fail.load(Ordering::Relaxed),
+            self.degraded_sandbox.load(Ordering::Relaxed),
         )
     }
 }

@@ -4,13 +4,13 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.5.0-orange.svg)](#бенчмарки)
+[![Release](https://img.shields.io/badge/version-0.6.0-orange.svg)](#бенчмарки)
 
 [English](README.md) · **Русский**
 
 Wardgate прозрачно стоит между MCP-клиентами и локальными (`stdio`) или удалёнными (`Streamable HTTP / SSE`) MCP-серверами. Он применяет детерминированную YAML-политику к `tools/call` и `resources/read`, может изолировать локальные дочерние серверы через Linux `Landlock` + `seccomp-bpf`, блокирует или редактирует утечки секретов и каналы эксфильтрации, проверяет discovery `tools/list` и опционально результаты `tools/call`, связывает аудит ответов с исходным инструментом, поддерживает правила session taint, шлюзы подтверждения и поэтапный rollout в режиме observe, а каждое решение записывает в криптографически проверяемый **журнал аудита RFC 6962 BLAKE3 Merkle** с **подписанными checkpoint Ed25519** и опциональными доказательствами включения.
 
-Эта ревизия добавляет опциональный измеритель энтропии и байтового бюджета исходящих аргументов, квитанции аудита с привязкой к политике и `wardgate verify-receipt`, rootless-изоляцию network namespace для обёрнутых дочерних процессов и опциональный допуск по `skill.lock.json`. Контекстная Unicode-проверка v0.5.0, `ed25519-dalek` 3.0.0 и защиты HTTP bind сохраняются. Политики v0.1–v0.5 без новых полей остаются валидными. Измеритель энтропии выключен, пока его явно не включат. Обёрнутые дети по умолчанию получают новый network namespace, если политика не выдаёт сетевой доступ. Это обновление документации не создаёт релизный тег.
+v0.6.0 закрывает оставшиеся fail-closed пробелы: точные целые в JCS, pinning upstream против SSRF, allowlist окружения, обязательная Linux-песочница в режиме enforce, Merkle-pin для `tools/list`, строгая проверка `inputSchema`, challenge для approval, эскалация IFC и детерминированный санитайзер ответов. Политики без новых полей остаются валидными. Профили каталога загружаются только через `wardgate init --profile`. Матрица покрытия: [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md).
 
 ```mermaid
 flowchart TD
@@ -147,7 +147,7 @@ tools:
 wardgate validate-policy --policy policy.yaml
 ```
 
-Ограничения путей, allowlist доменов, rate limit и правила подтверждения смотрите в [examples/policy.yaml](examples/policy.yaml). `path_allow`, `path_deny` и sandbox-гранты должны быть абсолютными путями (или glob, начинающимся с `*`, например `**/.env`). Относительные пути вроде `repo/README.md` отклоняются. Опциональные `defaults.secret_patterns` и `defaults.secret_allowlist` добавляют пользовательские regex сканера с лимитами длины и размера компиляции. Для реального дочернего процесса замените mock-команду его исполняемым файлом и аргументами и явно включите runtime-зависимости в sandbox-гранты. На Linux wrap по умолчанию применяет Landlock + seccomp, если ядро их поддерживает. `--require-sandbox` нужен, чтобы завершаться с ошибкой, а не деградировать на хостах без этих механизмов.
+Ограничения путей, allowlist доменов, rate limit и правила подтверждения смотрите в [examples/policy.yaml](examples/policy.yaml). `path_allow`, `path_deny` и sandbox-гранты должны быть абсолютными путями (или glob, начинающимся с `*`, например `**/.env`). Относительные пути вроде `repo/README.md` отклоняются. Опциональные `defaults.secret_patterns` и `defaults.secret_allowlist` добавляют пользовательские regex сканера с лимитами длины и размера компиляции. Для реального дочернего процесса замените mock-команду его исполняемым файлом и аргументами и явно включите runtime-зависимости в sandbox-гранты. На Linux wrap в режиме enforce требует Landlock + seccomp и завершается с ошибкой, если эти механизмы недоступны. `--allow-degraded-sandbox` разрешает деградацию явно; факт opt-in пишется в лог и метрики. `--observe` сохраняет прежний путь с предупреждением.
 
 `tools_list` принимает `off`, `warn` (по умолчанию) или `block`. Опциональный `tools_list_pin` указывает на JSON-пин хешей `name`, `description` и `inputSchema`. Пины v0.2 только с description по-прежнему загружаются. `--quota-state` сохраняет бюджеты `max_calls` и корзины rate-limit между перезапусками.
 
@@ -171,6 +171,39 @@ defaults:
 `--observe` записывает потенциальные блокировки `tools_call` или drift как `observe_deny` и всё равно пересылает исходный ответ. Session taint живёт в памяти: закрытие сессии его сбрасывает, `SIGHUP` сохраняет, `--quota-state` его не пишет.
 
 v0.5 проверяет Unicode с учётом соседних символов: персидский ZWNJ, индийский ZWJ, emoji-последовательности и обычные многоязычные буквы больше не шумят, а Trojan Source и joiners рядом с ASCII по-прежнему срабатывают. Мягкие переносы, ведущий BOM, RTL-метки и сбалансированные RTL-изоляты дают `warn`, а не блокировку. На корпусе из 52 образцов проверка диапазонов v0.4 дала **16/32** ложных срабатываний и **20/20** истинных; v0.5 дала **8/32** ложных `warn`/`block`, **0/32** ложных блокировок и **20/20** истинных. Повтор: `cargo test --locked --test unicode_corpus -- --nocapture`. Настройка, остаточный риск и переопределения `unicode_check` для отдельных tools — в [docs/unicode-multilingual.md](docs/unicode-multilingual.md).
+
+### v0.6.0: scaffold, профили и runtime pin
+
+`wardgate scaffold` обращается к stdio или HTTP MCP-серверу только через `initialize` и `tools/list` либо читает `--from-tools-json`. Команда пишет fail-closed политику и Merkle-pin:
+
+```sh
+wardgate scaffold --from-tools-json tools-list.json --dir .
+```
+
+Пример `tools-pin.json`:
+
+```json
+{
+  "schema_version": 3,
+  "hash_alg": "blake3-derive",
+  "tools": {
+    "echo": "5eb10d01242cc51fee29dd37993642d9e35f640bb2955c1ed8a412d9849cd4d9",
+    "shell_exec": "ba0b47f23ba9f81a8f2d0f65d6328675e7bb2e5acc7cfc04fee2365e05489deb"
+  },
+  "tools_merkle_root": "fcd7209498039b1edc30798195b9b42583d1450e2d403cc2f5659795d21779ff"
+}
+```
+
+Сгенерированная политика сохраняет `defaults.action: deny`. Безопасные инструменты получают `require_approval`. Инструменты, в схеме которых есть `command`, `path`, `url` и похожие ключи, остаются `deny` с комментарием `# TODO`.
+
+Профили каталога лежат в `profiles/catalog/` и никогда не подгружаются сами:
+
+```sh
+wardgate init --profile filesystem
+wardgate profile diff --profile github --policy policy.yaml
+```
+
+Внешний профиль не может ослабить `defaults.action`, не может использовать allow с `*` и не может разрешать инструменты `shell` / `exec` / `http` / `fetch` / `webhook`. Покрытие и остаточный риск перечислены в [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md).
 
 ### Измеритель исходящих аргументов, квитанции с привязкой к политике, сетевая изоляция и skill lock
 

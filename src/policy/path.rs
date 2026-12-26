@@ -55,6 +55,11 @@ const PATH_KEYS: &[&str] = &[
     "dir",
     "from",
     "to",
+    "cwd",
+    "root",
+    "uri",
+    "glob",
+    "args",
 ];
 
 pub fn looks_like_path_key(key: &str) -> bool {
@@ -70,13 +75,40 @@ pub fn collect_paths(args: &serde_json::Value, file_uri: Option<String>) -> Vec<
     out
 }
 
+fn file_uri_path(value: &str) -> Option<String> {
+    let rest = value
+        .strip_prefix("file://")
+        .or_else(|| value.strip_prefix("FILE://"))?;
+    let path = if let Some(stripped) = rest.strip_prefix("localhost") {
+        stripped
+    } else {
+        rest
+    };
+    if path.starts_with('/') {
+        Some(path.to_owned())
+    } else {
+        None
+    }
+}
+
+fn push_path_candidate(raw: &str, out: &mut Vec<String>) {
+    if let Some(path) = file_uri_path(raw) {
+        out.push(path);
+        return;
+    }
+    out.push(raw.to_owned());
+}
+
 fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {
             for (key, child) in map {
                 if let Some(s) = child.as_str() {
-                    if looks_like_path_key(key) || s.starts_with('/') {
-                        out.push(s.to_owned());
+                    if looks_like_path_key(key)
+                        || s.starts_with('/')
+                        || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                    {
+                        push_path_candidate(s, out);
                     }
                 } else {
                     collect(child, out);
@@ -85,7 +117,15 @@ fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                collect(item, out);
+                if let Some(s) = item.as_str() {
+                    if s.starts_with('/')
+                        || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                    {
+                        push_path_candidate(s, out);
+                    }
+                } else {
+                    collect(item, out);
+                }
             }
         }
         _ => {}
@@ -117,5 +157,22 @@ mod tests {
         std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
         let confined = confine_path(inside.join("link").to_str().unwrap()).unwrap();
         assert_eq!(confined, outside.to_str().unwrap());
+    }
+    #[test]
+    fn collects_file_uri_cwd_root_uri_glob_and_args() {
+        let args = serde_json::json!({
+            "cwd": "/srv/work",
+            "root": "/srv/data",
+            "uri": "file:///etc/passwd",
+            "glob": "/srv/data/**",
+            "args": ["/tmp/wardgate/out", "file://localhost/var/tmp/x"]
+        });
+        let paths = collect_paths(&args, None);
+        assert!(paths.iter().any(|p| p == "/srv/work"));
+        assert!(paths.iter().any(|p| p == "/srv/data"));
+        assert!(paths.iter().any(|p| p == "/etc/passwd"));
+        assert!(paths.iter().any(|p| p == "/srv/data/**"));
+        assert!(paths.iter().any(|p| p == "/tmp/wardgate/out"));
+        assert!(paths.iter().any(|p| p == "/var/tmp/x"));
     }
 }
