@@ -1,3 +1,4 @@
+use crate::ifc::Label;
 use crate::scanner::{self, SecretConfig};
 use serde_json::Value;
 use std::{
@@ -14,6 +15,7 @@ const WINDOW_CALLS: usize = 4;
 const MAX_SHAPE: usize = 4096;
 const MAX_SHAPE_DEPTH: usize = 8;
 const MAX_EMBEDDED_JSON: usize = 64 * 1024;
+const MAX_TAINT_VALUES: usize = 256;
 
 #[derive(Clone, Debug, Default)]
 pub struct Inflight {
@@ -39,6 +41,16 @@ pub struct Sessions {
     taint: Mutex<HashMap<String, Vec<String>>>,
     windows: Mutex<HashMap<String, Window>>,
     shapes: Mutex<HashMap<String, String>>,
+    labels: Mutex<HashMap<String, Label>>,
+    values: Mutex<HashMap<String, VecDeque<[u8; 32]>>>,
+    pins: Mutex<HashMap<String, PinnedTools>>,
+}
+
+#[derive(Clone, Default)]
+pub struct PinnedTools {
+    pub merkle_root: String,
+    pub schemas: HashMap<String, Value>,
+    pub hashes: HashMap<String, String>,
 }
 
 pub fn session_key(session: Option<&str>) -> &str {
@@ -117,6 +129,86 @@ impl Sessions {
         }
         if let Ok(mut windows) = self.windows.lock() {
             windows.remove(&key);
+        }
+        if let Ok(mut labels) = self.labels.lock() {
+            labels.remove(&key);
+        }
+        if let Ok(mut values) = self.values.lock() {
+            values.remove(&key);
+        }
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.remove(&key);
+        }
+    }
+
+    pub fn join_label(&self, session: Option<&str>, label: Label) {
+        let key = session_key(session).to_owned();
+        if let Ok(mut labels) = self.labels.lock() {
+            if labels.len() >= MAX_SESSIONS && !labels.contains_key(&key) {
+                return;
+            }
+            let current = labels.entry(key).or_default();
+            *current = current.join(label);
+        }
+    }
+
+    pub fn label(&self, session: Option<&str>) -> Label {
+        self.labels
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_key(session)).copied())
+            .unwrap_or_default()
+    }
+
+    pub fn remember_value(&self, session: Option<&str>, text: &str) {
+        if text.len() < 8 {
+            return;
+        }
+        let digest = blake3::derive_key("wardgate v1 taint-value", text.as_bytes());
+        let key = session_key(session).to_owned();
+        if let Ok(mut values) = self.values.lock() {
+            if values.len() >= MAX_SESSIONS && !values.contains_key(&key) {
+                return;
+            }
+            let ring = values.entry(key).or_default();
+            if ring.len() >= MAX_TAINT_VALUES {
+                ring.pop_front();
+            }
+            ring.push_back(digest);
+        }
+    }
+
+    pub fn sees_tainted_value(&self, session: Option<&str>, text: &str) -> bool {
+        if text.len() < 8 {
+            return false;
+        }
+        let digest = blake3::derive_key("wardgate v1 taint-value", text.as_bytes());
+        self.values
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(session_key(session))
+                    .map(|ring| ring.iter().any(|item| item == &digest))
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn store_pin(&self, session: Option<&str>, pin: PinnedTools) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.insert(session_key(session).to_owned(), pin);
+        }
+    }
+
+    pub fn pin(&self, session: Option<&str>) -> Option<PinnedTools> {
+        self.pins
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_key(session)).cloned())
+    }
+
+    pub fn clear_pin(&self, session: Option<&str>) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.remove(session_key(session));
         }
     }
 

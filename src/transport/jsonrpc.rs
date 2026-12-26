@@ -62,6 +62,12 @@ pub fn inspect(message: &Value) -> Result<Option<Call>, Value> {
         request: ApprovalRequest {
             tool: tool.into(),
             arguments,
+            nonce: String::new(),
+            exp_ns: 0,
+            policy_hash: String::new(),
+            server_id: String::new(),
+            tool_schema_hash: String::new(),
+            approval_challenge: String::new(),
         },
     }))
 }

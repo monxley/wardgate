@@ -4,6 +4,7 @@ mod v03;
 mod v04;
 mod v05;
 mod v06;
+mod v07;
 
 use serde_json::{json, Value};
 use wardgate::{

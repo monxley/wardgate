@@ -7,7 +7,11 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+
+fn json_str(value: &str) -> Value {
+    json!(value)
+}
 use std::{fs, path::Path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,12 +29,16 @@ pub struct PolicyBoundReceipt {
     pub decision: String,
     pub timestamp_ns: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tools_merkle_root: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub approval_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signature: String,
 }
 
 impl PolicyBoundReceipt {
     fn unsigned_value(&self) -> Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "schema_version": self.schema_version,
             "hash_alg": self.hash_alg,
             "sig_alg": self.sig_alg,
@@ -42,7 +50,14 @@ impl PolicyBoundReceipt {
             "policy_hash": self.policy_hash,
             "decision": self.decision,
             "timestamp_ns": self.timestamp_ns,
-        })
+        });
+        if !self.tools_merkle_root.is_empty() {
+            value["tools_merkle_root"] = json_str(&self.tools_merkle_root);
+        }
+        if !self.approval_hash.is_empty() {
+            value["approval_hash"] = json_str(&self.approval_hash);
+        }
+        value
     }
 }
 
@@ -77,6 +92,8 @@ pub fn issue(
         policy_hash: policy_hash.into(),
         decision: decision.into(),
         timestamp_ns,
+        tools_merkle_root: String::new(),
+        approval_hash: String::new(),
         signature: String::new(),
     };
     let body = canonicalize(&receipt.unsigned_value());
@@ -141,7 +158,10 @@ pub fn policy_hash_from_yaml(yaml: &str) -> Result<String> {
 
 pub fn hash_policy(policy: &crate::policy::Policy) -> String {
     let value = serde_json::to_value(policy).expect("policy serializes");
-    blake3::hash(&canonicalize(&value)).to_hex().to_string()
+    hex::encode(blake3::derive_key(
+        "wardgate v1 policy",
+        &canonicalize(&value),
+    ))
 }
 
 #[cfg(test)]

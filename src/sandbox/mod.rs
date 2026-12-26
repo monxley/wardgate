@@ -1,5 +1,18 @@
 use crate::policy::schema::Sandbox;
+use anyhow::Context;
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 use tokio::process::Command;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static MAP_HELPER: RefCell<Option<netns::MapHelper>> = const { RefCell::new(None) };
+}
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
@@ -23,34 +36,107 @@ pub fn isolate_network(config: &Sandbox, network_granted: bool) -> bool {
     config.wants_isolation() && !network_granted
 }
 
-fn sensitive(name: &str) -> bool {
+const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TZ", "TMPDIR"];
+const ENV_BLOCKLIST: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "BASH_ENV",
+    "ENV",
+    "PERL5OPT",
+    "RUBYOPT",
+];
+
+pub fn blocked_env_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    [
-        "KEY",
-        "TOKEN",
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "CREDENTIAL",
-        "API_KEY",
-    ]
-    .iter()
-    .any(|s| n == *s || n.ends_with(&format!("_{s}")))
-        || [
-            "AWS_",
-            "OPENAI_",
-            "ANTHROPIC_",
-            "GITHUB_",
-            "GH_",
-            "SLACK_",
-            "STRIPE_",
-        ]
+    ENV_BLOCKLIST.iter().any(|blocked| n == *blocked)
+}
+
+fn allowed_env_name(name: &str, passthrough: &[String]) -> bool {
+    if blocked_env_name(name) {
+        return false;
+    }
+    ENV_ALLOWLIST
         .iter()
-        .any(|s| n.starts_with(s))
-        || matches!(
-            n.as_str(),
-            "DATABASE_URL" | "CONNECTION_STRING" | "PRIVATE_KEY"
-        )
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        || passthrough.iter().any(|allowed| allowed == name)
+}
+
+pub fn path_is_world_writable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o002 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub fn reject_world_writable_path_env() -> anyhow::Result<()> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Ok(());
+    };
+    for entry in std::env::split_paths(&path) {
+        if entry.as_os_str().is_empty() {
+            anyhow::bail!("PATH contains an empty entry");
+        }
+        if path_is_world_writable(&entry) {
+            tracing::warn!(
+                path = %entry.display(),
+                "ignoring world-writable PATH entry"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
+    let raw = PathBuf::from(program);
+    if raw.components().count() > 1 || raw.is_absolute() {
+        if let Some(parent) = raw.parent() {
+            anyhow::ensure!(
+                !path_is_world_writable(parent),
+                "refusing to spawn from world-writable directory {}",
+                parent.display()
+            );
+        }
+        return Ok(raw);
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        anyhow::bail!("PATH is unset; cannot resolve {}", raw.display());
+    };
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() || path_is_world_writable(&dir) {
+            continue;
+        }
+        let candidate = dir.join(&raw);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "could not resolve {} on a non-world-writable PATH entry",
+        raw.display()
+    )
+}
+
+pub fn verify_binary_sha256(program: &Path, expected: &str) -> anyhow::Result<()> {
+    let bytes = fs::read(program).with_context(|| format!("read {}", program.display()))?;
+    let got = hex::encode(Sha256::digest(&bytes));
+    anyhow::ensure!(
+        got.eq_ignore_ascii_case(expected),
+        "binary_sha256 mismatch for {}",
+        program.display()
+    );
+    Ok(())
 }
 pub fn landlock_abi() -> Option<i64> {
     #[cfg(target_os = "linux")]
@@ -94,8 +180,10 @@ pub fn configure_with_network(
     required: bool,
     network_granted: bool,
 ) -> anyhow::Result<()> {
-    cmd.env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| !sensitive(&k.to_string_lossy())));
+    cmd.env_clear().envs(
+        std::env::vars_os()
+            .filter(|(k, _)| allowed_env_name(&k.to_string_lossy(), &config.env_passthrough)),
+    );
     let isolate = isolate_network(config, network_granted);
     #[cfg(not(target_os = "linux"))]
     {
@@ -149,6 +237,14 @@ pub fn configure_with_network(
         } else {
             false
         };
+        let map_fds = if netns_ok {
+            let helper = netns::MapHelper::start()?;
+            let fds = helper.child_fds();
+            MAP_HELPER.with(|slot| *slot.borrow_mut() = Some(helper));
+            Some(fds)
+        } else {
+            None
+        };
         match (
             rules.is_some(),
             filter.is_some(),
@@ -183,10 +279,12 @@ pub fn configure_with_network(
         // only makes syscalls with descriptors and buffers owned by this closure.
         unsafe {
             cmd.pre_exec(move || {
-                let check = |failed: bool| -> std::io::Result<()> {
+                let check = |failed: bool, step: &[u8]| -> std::io::Result<()> {
                     if failed {
                         if required {
-                            return Err(std::io::Error::last_os_error());
+                            let err = std::io::Error::last_os_error();
+                            let _ = libc::write(2, step.as_ptr().cast(), step.len());
+                            return Err(err);
                         }
                         let msg = b"wardgate: warning: child sandbox degraded\n";
                         libc::write(2, msg.as_ptr().cast(), msg.len());
@@ -194,17 +292,25 @@ pub fn configure_with_network(
                     Ok(())
                 };
                 if netns_ok {
-                    if let Err(err) = netns::isolate_current() {
+                    if let Err(err) = netns::isolate_current_with(map_fds) {
                         if required {
+                            let msg = b"wardgate: child netns isolation failed\n";
+                            let _ = libc::write(2, msg.as_ptr().cast(), msg.len());
                             return Err(err);
                         }
                         let msg = b"wardgate: warning: child netns isolation degraded\n";
                         libc::write(2, msg.as_ptr().cast(), msg.len());
                     }
                 }
-                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)?;
+                check(
+                    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0,
+                    b"wardgate: PR_SET_NO_NEW_PRIVS failed\n",
+                )?;
                 if let Some(fd) = &rules {
-                    check(libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0)?;
+                    check(
+                        libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0,
+                        b"wardgate: landlock_restrict_self failed\n",
+                    )?;
                     libc::close(fd.as_raw_fd());
                 }
                 if let Some(code) = &filter {
@@ -212,11 +318,59 @@ pub fn configure_with_network(
                         len: code.len() as _,
                         filter: code.as_ptr().cast_mut().cast(),
                     };
-                    check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) < 0)?;
+                    check(
+                        libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) < 0,
+                        b"wardgate: seccomp failed\n",
+                    )?;
                 }
                 Ok(())
             });
         }
     }
+    harden_child(cmd);
     Ok(())
+}
+
+fn harden_child(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            cmd.pre_exec(|| {
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                let mut fd = 3;
+                while fd < 256 {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                    fd += 1;
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowlist_drops_injection_and_secrets() {
+        assert!(allowed_env_name("PATH", &[]));
+        assert!(allowed_env_name("HOME", &[]));
+        assert!(allowed_env_name("SAFE", &["SAFE".into()]));
+        assert!(!allowed_env_name("SAFE", &[]));
+        assert!(!allowed_env_name("LD_PRELOAD", &["LD_PRELOAD".into()]));
+        assert!(!allowed_env_name("NODE_OPTIONS", &["NODE_OPTIONS".into()]));
+        assert!(!allowed_env_name("AWS_SECRET_ACCESS_KEY", &[]));
+        assert!(blocked_env_name("PYTHONPATH"));
+        assert!(blocked_env_name("BASH_ENV"));
+        assert!(blocked_env_name("LD_LIBRARY_PATH"));
+    }
 }

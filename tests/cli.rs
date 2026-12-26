@@ -125,7 +125,7 @@ fn child_env_and_response() {
     for enabled in [false, true] {
         fs::write(
             &policy,
-            format!("version: 1\ndefaults: {{redact_secrets_in_responses: {enabled}}}\ntools: []"),
+            format!("version: 1\ndefaults: {{redact_secrets_in_responses: {enabled}}}\nsandbox: {{env_passthrough: [SAFE]}}\ntools: []"),
         )
         .unwrap();
         let out=Command::new(env!("CARGO_BIN_EXE_wardgate")).args(["wrap","--policy"]).arg(&policy).args(["--","/bin/sh","-c",r#"test -z "$SVC_TOKEN$AWS_REGION$GITHUB_USER$OPENAI_PROJECT$ANTHROPIC_USER$DB_PASSWORD$OTHER_KEY$DB_SECRET" && echo "$SAFE""#]).envs(["SVC_TOKEN","AWS_REGION","GITHUB_USER","OPENAI_PROJECT","ANTHROPIC_USER","DB_PASSWORD","OTHER_KEY","DB_SECRET"].map(|k|(k,"filtered"))).env("SAFE","AKIAABCDEFGHIJKLMNOP").output().unwrap();

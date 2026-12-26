@@ -13,6 +13,45 @@ const CLOCK_SKEW_MS: u64 = 5_000;
 pub struct Quota {
     remaining: Option<u64>,
     bucket: Option<Bucket>,
+    cusum: Cusum,
+}
+
+/// O(1) CUSUM detector: S_k = max(0, S_{k-1} + r(t_{k-1}→t_k) − μ_0).
+#[derive(Debug, Clone)]
+pub struct Cusum {
+    score: f64,
+    last: Option<Instant>,
+    mu0: f64,
+    threshold: f64,
+}
+
+impl Default for Cusum {
+    fn default() -> Self {
+        Self {
+            score: 0.0,
+            last: None,
+            mu0: 1.0,
+            threshold: 8.0,
+        }
+    }
+}
+
+impl Cusum {
+    pub fn observe(&mut self, now: Instant, weight: f64) -> bool {
+        let increment = if let Some(last) = self.last {
+            let dt = now.saturating_duration_since(last).as_secs_f64().max(0.001);
+            (weight / dt) - self.mu0
+        } else {
+            weight - self.mu0
+        };
+        self.score = (self.score + increment).max(0.0);
+        self.last = Some(now);
+        self.score >= self.threshold
+    }
+
+    pub fn score(&self) -> f64 {
+        self.score
+    }
 }
 struct Bucket {
     rate: f64,
@@ -30,6 +69,7 @@ impl Quota {
     pub fn new(max_calls: Option<u64>, rate: Option<u32>, burst: Option<u32>) -> Self {
         Self {
             remaining: max_calls,
+            cusum: Cusum::default(),
             bucket: rate.map(|r| {
                 let capacity = burst.unwrap_or(r) as f64;
                 Bucket {
@@ -98,6 +138,9 @@ impl Quota {
             *count -= 1
         }
         true
+    }
+    pub fn observe_cusum(&mut self, weight: f64) -> bool {
+        self.cusum.observe(Instant::now(), weight)
     }
 }
 
@@ -276,5 +319,19 @@ mod tests {
             last_unix_ms: unix_ms() + 60_000,
         }));
         assert!(!q.take());
+    }
+    #[test]
+    fn cusum_trips_on_burst_rate() {
+        let mut cusum = Cusum::default();
+        let t = Instant::now();
+        assert!(!cusum.observe(t, 1.0));
+        let mut tripped = false;
+        for i in 1..20 {
+            if cusum.observe(t + Duration::from_millis(i * 10), 4.0) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "score={}", cusum.score());
     }
 }

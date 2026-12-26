@@ -198,13 +198,49 @@ impl PolicyEngine {
     ) -> Option<crate::scanner::egress::EgressTrip> {
         let defaults = self.defaults();
         let payload = crate::scanner::egress::concat_arguments(args);
-        self.egress.lock().ok()?.observe(
+        let sliding = defaults.sliding_entropy_bits.or_else(|| {
+            defaults
+                .egress_meter
+                .then_some(crate::policy::schema::DEFAULT_MAX_ENTROPY_BITS)
+        });
+        self.egress.lock().ok()?.observe_ex(
             session.unwrap_or("default"),
             &payload,
-            defaults.entropy_limit(),
-            defaults.entropy_min_bytes,
-            defaults.max_egress_bytes_per_min,
+            crate::scanner::egress::EgressLimits {
+                max_entropy_bits: defaults.entropy_limit(),
+                entropy_min_bytes: defaults.entropy_min_bytes,
+                max_egress_bytes_per_min: defaults.max_egress_bytes_per_min,
+                sliding_entropy_bits: sliding,
+                max_egress_bits_per_min: defaults.max_egress_bits_per_min,
+            },
         )
+    }
+    pub fn check_cusum(&self, session: Option<&str>, weight: f64) -> bool {
+        if !self.defaults().cusum {
+            return false;
+        }
+        if let Some(id) = session {
+            if let Ok(mut sessions) = self.sessions.lock() {
+                if let Some(quota) = sessions.get_mut(id) {
+                    return quota.observe_cusum(weight);
+                }
+            }
+        }
+        self.quota
+            .lock()
+            .ok()
+            .is_some_and(|mut q| q.observe_cusum(weight))
+    }
+    pub fn pin_tools_enabled(&self) -> bool {
+        let d = self.defaults();
+        d.pin_tools.unwrap_or(d.tools_list_pin.is_some())
+    }
+    pub fn tool_rule(&self, name: &str) -> Option<crate::policy::schema::Rule> {
+        let c = self.compiled();
+        c.names
+            .matches(name)
+            .first()
+            .map(|&i| c.policy.tools[i].clone())
     }
     pub fn baseline(&self) -> Option<OutputBaseline> {
         self.compiled().baseline.clone()

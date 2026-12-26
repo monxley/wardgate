@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0 — 2026-12-26
+
+Fail-closed security upgrade on top of v0.5.0. Existing YAML that omits the new fields stays valid. Enforce-mode `wrap` now requires the Linux sandbox unless `--allow-degraded-sandbox` or `--observe` is set.
+
+### Fixed
+
+- JCS canonicalization serializes `u64`/`i64` exactly, so `timestamp_ns` values above 2^53 no longer collide.
+- HTTP upstream pinning rejects DNS names that resolve to private, loopback, link-local or metadata addresses, and sets connect/request timeouts. Explicit loopback upstreams remain reachable.
+- Child environments use an allowlist (`PATH`, `HOME`, `LANG`, `TZ`, `TMPDIR` plus `sandbox.env_passthrough`) and never forward `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH` or `BASH_ENV`.
+- Skill lock loading rejects symlink escape and can verify an Ed25519 signature.
+- Checkpoint and receipt verification use `verify_strict`.
+
+### Added
+
+- Opt-in `profiles/catalog/*.yaml` with `wardgate init --profile`, `wardgate profile diff` and `tests/profiles_lint.rs`.
+- `wardgate scaffold` writes `tools-pin.json` and a default-deny `policy.yaml` from `tools/list` without calling tools.
+- Runtime `tools/list` Merkle pinning, strict `inputSchema` checks, approval challenges, a 2D IFC lattice, sliding-window entropy, bit budgets, CUSUM and a deterministic output sanitizer.
+- [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md) with guaranteed, best-effort and out-of-scope rows.
+
 ## Unreleased — egress meter, policy-bound receipts, netns and skill lock
 
 Standalone security upgrade on top of v0.5.0. Existing YAML that omits the new fields stays valid. This change does not create a release tag.

@@ -146,6 +146,24 @@ pub struct Defaults {
     pub require_skill_lock: bool,
     /// Path to the skill lock manifest. Defaults to `skill.lock.json` when required.
     pub skill_lock: Option<String>,
+    /// Fail closed when a configured `tools_list_pin` drifts. Default true when a pin is set.
+    pub pin_tools: Option<bool>,
+    /// Validate `tools/call` arguments against the pinned `inputSchema`.
+    pub enforce_input_schema: bool,
+    /// Hard cap on inspected response bytes.
+    pub max_response_bytes: Option<usize>,
+    /// Strip invisible/bidi characters and neutralize external Markdown pixels.
+    pub sanitize_output: bool,
+    /// Hosts allowed to remain as Markdown image/link targets after sanitizing.
+    pub markdown_allow: Vec<String>,
+    /// Enable the 2D IFC lattice (`Confidentiality × Integrity`).
+    pub ifc: bool,
+    /// Sliding-window entropy ceiling. Omit to disable unless `egress_meter` is true.
+    pub sliding_entropy_bits: Option<f64>,
+    /// Information budget in bits per rolling minute (`sum L_k * H(X_k)`).
+    pub max_egress_bits_per_min: Option<u64>,
+    /// Enable the O(1) CUSUM anomaly detector.
+    pub cusum: bool,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -175,6 +193,15 @@ impl Default for Defaults {
             max_egress_bytes_per_min: None,
             require_skill_lock: false,
             skill_lock: None,
+            pin_tools: None,
+            enforce_input_schema: false,
+            max_response_bytes: None,
+            sanitize_output: false,
+            markdown_allow: Vec::new(),
+            ifc: false,
+            sliding_entropy_bits: None,
+            max_egress_bits_per_min: None,
+            cusum: false,
         }
     }
 }
@@ -239,6 +266,13 @@ pub struct Sandbox {
     pub isolate_network: Option<bool>,
     /// Explicit network allowlist. A non-empty list grants child network access.
     pub network_allow: Vec<String>,
+    /// Fail closed when Landlock, seccomp or netns cannot be applied.
+    /// Omit to require the sandbox in enforce mode.
+    pub required: Option<bool>,
+    /// Extra environment variables forwarded to the child after the allowlist.
+    pub env_passthrough: Vec<String>,
+    /// Optional SHA-256 of the wrapped executable.
+    pub binary_sha256: Option<String>,
 }
 impl Sandbox {
     pub fn wants_isolation(&self) -> bool {
@@ -267,6 +301,15 @@ pub struct Rule {
     /// Per-tool network grant. `allow` keeps host networking for the wrapped server.
     #[serde(default)]
     pub network: NetworkMode,
+    /// IFC confidentiality label for this tool.
+    #[serde(default)]
+    pub confidentiality: Option<String>,
+    /// IFC integrity label for this tool.
+    #[serde(default)]
+    pub integrity: Option<String>,
+    /// Mark this tool as an external sink for IFC escalation.
+    #[serde(default)]
+    pub external_sink: bool,
 }
 
 pub fn compile_secret_regex(pattern: &str) -> Result<regex::Regex> {
@@ -310,6 +353,37 @@ impl Policy {
             d.max_egress_bytes_per_min != Some(0),
             "max_egress_bytes_per_min must be positive"
         );
+        ensure!(
+            d.max_response_bytes != Some(0),
+            "max_response_bytes must be positive"
+        );
+        ensure!(
+            d.max_egress_bits_per_min != Some(0),
+            "max_egress_bits_per_min must be positive"
+        );
+        if let Some(bits) = d.sliding_entropy_bits {
+            ensure!(
+                bits.is_finite() && bits > 0.0 && bits <= 8.0,
+                "sliding_entropy_bits must be in (0, 8]"
+            );
+        }
+        if let Some(hash) = &self.sandbox.binary_sha256 {
+            ensure!(
+                hash.len() == 64 && hex::decode(hash).is_ok(),
+                "binary_sha256 must be 64 hex characters"
+            );
+        }
+        for name in &self.sandbox.env_passthrough {
+            ensure!(
+                !name.trim().is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "invalid env_passthrough name"
+            );
+            ensure!(
+                !crate::sandbox::blocked_env_name(name),
+                "env_passthrough cannot include runtime injection variable {name}"
+            );
+        }
         if let Some(path) = &d.skill_lock {
             ensure!(!path.trim().is_empty(), "empty skill_lock");
         }

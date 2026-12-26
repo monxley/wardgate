@@ -20,10 +20,14 @@ pub fn preset_yaml(name: &str) -> Result<&'static str> {
     })
 }
 
-pub fn write_policy(dir: &Path, preset: &str, force: bool) -> Result<PathBuf> {
-    let yaml = preset_yaml(preset)?;
+pub fn write_yaml(dir: &Path, yaml: &str, force: bool) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let path = dir.join("policy.yaml");
+    write_policy_file(&path, yaml, force)?;
+    Ok(path)
+}
+
+fn write_policy_file(path: &Path, yaml: &str, force: bool) -> Result<()> {
     if path.try_exists()? && !force {
         anyhow::bail!(
             "{} already exists; re-run with --force to overwrite",
@@ -37,10 +41,15 @@ pub fn write_policy(dir: &Path, preset: &str, force: bool) -> Result<PathBuf> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o644);
     }
-    let mut file = options.open(&path)?;
+    let mut file = options.open(path)?;
     file.write_all(yaml.as_bytes())?;
     file.sync_all()?;
-    Ok(path)
+    Ok(())
+}
+
+pub fn write_policy(dir: &Path, preset: &str, force: bool) -> Result<PathBuf> {
+    let yaml = preset_yaml(preset)?;
+    write_yaml(dir, yaml, force)
 }
 
 pub fn next_steps(preset: &str, policy: &Path) -> String {

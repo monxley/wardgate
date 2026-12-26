@@ -32,6 +32,17 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
             out.push(b']');
         }
         Value::Number(n) => {
+            // Integers must keep full 64-bit precision. Casting through f64
+            // drops the low bits of values such as `timestamp_ns` (> 2^53)
+            // and would let distinct audit leaves share a canonical form.
+            if let Some(u) = n.as_u64() {
+                out.extend(u.to_string().bytes());
+                return;
+            }
+            if let Some(i) = n.as_i64() {
+                out.extend(i.to_string().bytes());
+                return;
+            }
             let x = n.as_f64().unwrap();
             if x == 0.0 {
                 out.push(b'0');
@@ -111,6 +122,32 @@ mod tests {
         assert_eq!(
             canonicalize(&Value::from("\u{f}\n/\"")),
             br#""\u000f\n/\"""#
+        );
+    }
+    #[test]
+    fn large_u64_keeps_distinct_canonical_forms() {
+        let a = serde_json::json!({"timestamp_ns": 1_767_000_000_000_000_001u64});
+        let b = serde_json::json!({"timestamp_ns": 1_767_000_000_000_000_002u64});
+        let ca = canonicalize(&a);
+        let cb = canonicalize(&b);
+        assert_ne!(ca, cb);
+        assert_eq!(
+            String::from_utf8(ca).unwrap(),
+            r#"{"timestamp_ns":1767000000000000001}"#
+        );
+        assert_eq!(
+            String::from_utf8(cb).unwrap(),
+            r#"{"timestamp_ns":1767000000000000002}"#
+        );
+        let max = serde_json::json!({"n": u64::MAX});
+        assert_eq!(
+            String::from_utf8(canonicalize(&max)).unwrap(),
+            format!(r#"{{"n":{}}}"#, u64::MAX)
+        );
+        let min = serde_json::json!({"n": i64::MIN});
+        assert_eq!(
+            String::from_utf8(canonicalize(&min)).unwrap(),
+            format!(r#"{{"n":{}}}"#, i64::MIN)
         );
     }
 }

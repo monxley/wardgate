@@ -12,4 +12,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test --test profiles_lint
       - run: cargo build --release

@@ -1,0 +1,23 @@
+id: filesystem
+tier: core
+opt_in: true
+description: Fail-closed filesystem profile. Paths must be reviewed before enforce.
+policy:
+  version: 1
+  defaults:
+    action: deny
+    redact_secrets_in_responses: true
+    pin_tools: true
+    enforce_input_schema: true
+    sanitize_output: true
+  sandbox:
+    required: true
+    read_only: [/srv/data]
+  tools:
+    - name: fs_read
+      action: require_approval
+      path_allow: ["/srv/data/**"]
+      path_deny: ["**/.env", "**/.ssh/**"]
+    - name: fs_list
+      action: require_approval
+      path_allow: ["/srv/data/**"]

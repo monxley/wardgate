@@ -4,13 +4,13 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.5.0-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.6.0-orange.svg)](#benchmarks)
 
 **English** · [Русский](README.ru.md)
 
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery and optional `tools/call` results, correlates response audit events to the originating tool, supports session taint rules, approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
-This revision adds an optional egress entropy and byte-budget meter, policy-bound audit receipts with `wardgate verify-receipt`, rootless Linux network-namespace isolation for wrapped children, and an optional `skill.lock.json` admission hook. v0.5.0 contextual Unicode inspection, `ed25519-dalek` 3.0.0 and the HTTP bind guards remain in place. Existing v0.1–v0.5 policies that omit the new fields stay valid. The egress meter stays off until enabled. Wrapped children default to a fresh network namespace unless the policy grants network access. This documentation update does not create a release tag.
+v0.6.0 closes the remaining fail-closed gaps: exact JCS integers, upstream SSRF pinning, an environment allowlist, required Linux sandboxing in enforce mode, Merkle-pinned `tools/list`, strict `inputSchema` checks, approval challenges, IFC escalation and a deterministic output sanitizer. Existing policies that omit the new fields stay valid. Catalog profiles load only through `wardgate init --profile`. See [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md) for guaranteed, best-effort and out-of-scope coverage.
 
 ```mermaid
 flowchart TD
@@ -41,6 +41,8 @@ Create a starter policy, then dry-run it before enforcing:
 wardgate init --preset claude-desktop
 wardgate wrap --observe --policy policy.yaml -- your-mcp-server
 wardgate wrap --policy policy.yaml -- your-mcp-server
+wardgate scaffold --from-tools-json tools-list.json --dir .
+wardgate init --profile filesystem
 ```
 
 Presets: `claude-desktop`, `filesystem`, `github`. `init` refuses to overwrite an existing `policy.yaml` unless you pass `--force`.
@@ -147,7 +149,7 @@ Validate before deployment:
 wardgate validate-policy --policy policy.yaml
 ```
 
-See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. `path_allow`, `path_deny` and sandbox grants must be absolute paths (or a glob starting with `*`, such as `**/.env`). Relative paths such as `repo/README.md` are rejected. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. On Linux, wrap applies Landlock + seccomp by default when the kernel supports them. Use `--require-sandbox` to fail closed instead of degrading on hosts without those controls.
+See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. `path_allow`, `path_deny` and sandbox grants must be absolute paths (or a glob starting with `*`, such as `**/.env`). Relative paths such as `repo/README.md` are rejected. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. On Linux, enforce-mode wrap requires Landlock + seccomp and fails closed when those controls are unavailable. Pass `--allow-degraded-sandbox` only when a degraded child is acceptable; the opt-in is logged and counted in metrics. `--observe` keeps the previous warn-and-continue path.
 
 `tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON pin of tool `name`, `description` and `inputSchema` hashes. v0.2 description-only pins still load. `--quota-state` persists `max_calls` budgets and rate-limit buckets across restarts.
 
@@ -179,6 +181,39 @@ defaults:
 tools:
   - {name: fetch_page, action: allow, unicode_check: warn, unicode_exemptions: [soft_hyphen, bom]}
 ```
+
+### v0.6.0 scaffold, profiles and runtime pins
+
+`wardgate scaffold` talks to a stdio or HTTP MCP server with `initialize` and `tools/list` only, or reads `--from-tools-json`. It writes a fail-closed policy and a Merkle pin:
+
+```sh
+wardgate scaffold --from-tools-json tools-list.json --dir .
+```
+
+Sample `tools-pin.json` from that command:
+
+```json
+{
+  "schema_version": 3,
+  "hash_alg": "blake3-derive",
+  "tools": {
+    "echo": "5eb10d01242cc51fee29dd37993642d9e35f640bb2955c1ed8a412d9849cd4d9",
+    "shell_exec": "ba0b47f23ba9f81a8f2d0f65d6328675e7bb2e5acc7cfc04fee2365e05489deb"
+  },
+  "tools_merkle_root": "fcd7209498039b1edc30798195b9b42583d1450e2d403cc2f5659795d21779ff"
+}
+```
+
+The generated policy keeps `defaults.action: deny`. Safe tools become `require_approval`. Tools whose schema mentions `command`, `path`, `url` or similar keys stay `deny` with a `# TODO` comment.
+
+Catalog profiles live in `profiles/catalog/` and never load automatically:
+
+```sh
+wardgate init --profile filesystem
+wardgate profile diff --profile github --policy policy.yaml
+```
+
+External profiles cannot loosen `defaults.action`, cannot use `*` allows, and cannot allow `shell` / `exec` / `http` / `fetch` / `webhook` tools. Coverage and residual risk are listed in [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md).
 
 ### Egress meter, policy-bound receipts, network isolation and skill lock
 

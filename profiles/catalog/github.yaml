@@ -1,0 +1,26 @@
+id: github
+tier: external
+opt_in: true
+description: External GitHub profile. Read tools need approval; writes stay denied.
+policy:
+  version: 1
+  defaults:
+    action: deny
+    redact_secrets_in_responses: true
+    pin_tools: true
+    enforce_input_schema: true
+  sandbox:
+    required: true
+  tools:
+    - name: get_file_contents
+      action: require_approval
+    - name: search_code
+      action: require_approval
+    - name: list_issues
+      action: require_approval
+    - name: create_issue
+      action: deny
+    - name: push_files
+      action: deny
+    - name: delete_file
+      action: deny
