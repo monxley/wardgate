@@ -2,11 +2,17 @@ use crate::policy::schema::Sandbox;
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static MAP_HELPER: RefCell<Option<netns::MapHelper>> = const { RefCell::new(None) };
+}
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
@@ -178,7 +184,6 @@ pub fn configure_with_network(
         std::env::vars_os()
             .filter(|(k, _)| allowed_env_name(&k.to_string_lossy(), &config.env_passthrough)),
     );
-    harden_child(cmd);
     let isolate = isolate_network(config, network_granted);
     #[cfg(not(target_os = "linux"))]
     {
@@ -232,6 +237,14 @@ pub fn configure_with_network(
         } else {
             false
         };
+        let map_fds = if netns_ok {
+            let helper = netns::MapHelper::start()?;
+            let fds = helper.child_fds();
+            MAP_HELPER.with(|slot| *slot.borrow_mut() = Some(helper));
+            Some(fds)
+        } else {
+            None
+        };
         match (
             rules.is_some(),
             filter.is_some(),
@@ -266,10 +279,12 @@ pub fn configure_with_network(
         // only makes syscalls with descriptors and buffers owned by this closure.
         unsafe {
             cmd.pre_exec(move || {
-                let check = |failed: bool| -> std::io::Result<()> {
+                let check = |failed: bool, step: &[u8]| -> std::io::Result<()> {
                     if failed {
                         if required {
-                            return Err(std::io::Error::last_os_error());
+                            let err = std::io::Error::last_os_error();
+                            let _ = libc::write(2, step.as_ptr().cast(), step.len());
+                            return Err(err);
                         }
                         let msg = b"wardgate: warning: child sandbox degraded\n";
                         libc::write(2, msg.as_ptr().cast(), msg.len());
@@ -277,17 +292,25 @@ pub fn configure_with_network(
                     Ok(())
                 };
                 if netns_ok {
-                    if let Err(err) = netns::isolate_current() {
+                    if let Err(err) = netns::isolate_current_with(map_fds) {
                         if required {
+                            let msg = b"wardgate: child netns isolation failed\n";
+                            let _ = libc::write(2, msg.as_ptr().cast(), msg.len());
                             return Err(err);
                         }
                         let msg = b"wardgate: warning: child netns isolation degraded\n";
                         libc::write(2, msg.as_ptr().cast(), msg.len());
                     }
                 }
-                check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)?;
+                check(
+                    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0,
+                    b"wardgate: PR_SET_NO_NEW_PRIVS failed\n",
+                )?;
                 if let Some(fd) = &rules {
-                    check(libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0)?;
+                    check(
+                        libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0) < 0,
+                        b"wardgate: landlock_restrict_self failed\n",
+                    )?;
                     libc::close(fd.as_raw_fd());
                 }
                 if let Some(code) = &filter {
@@ -295,12 +318,16 @@ pub fn configure_with_network(
                         len: code.len() as _,
                         filter: code.as_ptr().cast_mut().cast(),
                     };
-                    check(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) < 0)?;
+                    check(
+                        libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) < 0,
+                        b"wardgate: seccomp failed\n",
+                    )?;
                 }
                 Ok(())
             });
         }
     }
+    harden_child(cmd);
     Ok(())
 }
 
