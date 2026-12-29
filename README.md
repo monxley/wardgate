@@ -8,6 +8,17 @@
 
 **English** · [Русский](README.ru.md)
 
+## Quick start: protect your agent in one command
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/monxley/wardgate/main/install.sh | sh
+./demo/run.sh
+```
+
+The installer puts `wardgate`, `wardmem`, and `skill-gate` in `~/.local/bin` after checking each release binary against `SHA256SUMS`. The demo scans a risky skill, lets a scripted agent read a synthetic `.env`, blocks the outbound POST, then records and verifies the decision in wardmem. Details: [demo/README.md](demo/README.md).
+
+![Wardgate demo: skill-gate flags a webhook helper, the gateway redacts a synthetic dotenv key, blocks exfiltration, and wardmem verifies the audit chain](demo/assets/demo.gif)
+
 Wardgate sits transparently between MCP clients and local (`stdio`) or remote (`Streamable HTTP / SSE`) MCP servers. It enforces deterministic YAML policy on `tools/call` and `resources/read`, can isolate local child servers with Linux `Landlock` + `seccomp-bpf`, blocks or redacts secret/exfiltration leaks, inspects `tools/list` discovery and optional `tools/call` results, correlates response audit events to the originating tool, supports session taint rules, approval gates and observe-mode rollout, and records every decision in a cryptographically verifiable **RFC 6962 BLAKE3 Merkle audit log** with **Ed25519 signed checkpoints** and optional inclusion proofs.
 
 v0.6.0 closes the remaining fail-closed gaps: exact JCS integers, upstream SSRF pinning, an environment allowlist, required Linux sandboxing in enforce mode, Merkle-pinned `tools/list`, strict `inputSchema` checks, approval challenges, IFC escalation and a deterministic output sanitizer. Existing policies that omit the new fields stay valid. Catalog profiles load only through `wardgate init --profile`. See [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md) for guaranteed, best-effort and out-of-scope coverage.

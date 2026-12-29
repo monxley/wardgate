@@ -17,6 +17,70 @@ jobs:
       - run: cargo test
       - run: cargo test --test profiles_lint
       - run: cargo build --release
+  bundle-demo:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Install shellcheck, pipx, and a release Rust toolchain
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck pipx
+          else
+            brew install shellcheck pipx
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: shellcheck -x install.sh demo/run.sh
+      - run: sh install.sh --dry-run
+      - run: cargo build --locked --release
+      - name: Install wardmem and skill-gate for the offline demo
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          pipx install "git+https://github.com/monxley/skill-gate@v0.5.0"
+          os="$(uname -s)"
+          arch="$(uname -m)"
+          asset=""
+          if [ "$os" = "Linux" ] && [ "$arch" = "x86_64" ]; then
+            asset="wardmem-linux-x86_64"
+          elif [ "$os" = "Linux" ] && { [ "$arch" = "aarch64" ] || [ "$arch" = "arm64" ]; }; then
+            asset="wardmem-linux-aarch64"
+          elif [ "$os" = "Darwin" ] && { [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; }; then
+            asset="wardmem-macos-arm64"
+          elif [ "$os" = "Darwin" ] && [ "$arch" = "x86_64" ]; then
+            asset="wardmem-macos-x86_64"
+          fi
+          if [ -n "$asset" ] && curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              -o /tmp/wardmem "https://github.com/monxley/wardmem/releases/download/v0.6.1/${asset}"; then
+            curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              -o /tmp/wardmem.SHA256SUMS "https://github.com/monxley/wardmem/releases/download/v0.6.1/SHA256SUMS"
+            expected="$(awk -v a="$asset" '$2==a {print $1}' /tmp/wardmem.SHA256SUMS)"
+            if [ "$os" = "Darwin" ]; then
+              actual="$(shasum -a 256 /tmp/wardmem | awk '{print $1}')"
+            else
+              actual="$(sha256sum /tmp/wardmem | awk '{print $1}')"
+            fi
+            if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+              echo "SHA-256 mismatch for $asset" >&2
+              exit 1
+            fi
+            cp /tmp/wardmem "$HOME/.local/bin/wardmem"
+            chmod 0755 "$HOME/.local/bin/wardmem"
+          else
+            cargo install --git https://github.com/monxley/wardmem --tag v0.6.1 --locked
+          fi
+          cp target/release/wardgate "$HOME/.local/bin/wardgate"
+      - name: Run the offline demo
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          DEMO_PACE=0 ./demo/run.sh
   release-targets:
     runs-on: ${{ matrix.os }}
     strategy:

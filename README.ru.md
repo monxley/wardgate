@@ -8,6 +8,17 @@
 
 [English](README.md) · **Русский**
 
+## Быстрый старт: защитите агента одной командой
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/monxley/wardgate/main/install.sh | sh
+./demo/run.sh
+```
+
+Установщик кладёт `wardgate`, `wardmem` и `skill-gate` в `~/.local/bin` после сверки каждого бинарника с `SHA256SUMS`. Демо сканирует опасный skill, даёт скриптовому агенту прочитать синтетический `.env`, блокирует исходящий POST, затем записывает и проверяет решение в wardmem. Подробности: [demo/README.ru.md](demo/README.ru.md).
+
+![Демо Wardgate: skill-gate помечает webhook-helper, шлюз редактирует синтетический ключ из dotenv, блокирует эксфильтрацию, wardmem проверяет цепочку аудита](demo/assets/demo.gif)
+
 Wardgate прозрачно стоит между MCP-клиентами и локальными (`stdio`) или удалёнными (`Streamable HTTP / SSE`) MCP-серверами. Он применяет детерминированную YAML-политику к `tools/call` и `resources/read`, может изолировать локальные дочерние серверы через Linux `Landlock` + `seccomp-bpf`, блокирует или редактирует утечки секретов и каналы эксфильтрации, проверяет discovery `tools/list` и опционально результаты `tools/call`, связывает аудит ответов с исходным инструментом, поддерживает правила session taint, шлюзы подтверждения и поэтапный rollout в режиме observe, а каждое решение записывает в криптографически проверяемый **журнал аудита RFC 6962 BLAKE3 Merkle** с **подписанными checkpoint Ed25519** и опциональными доказательствами включения.
 
 v0.6.0 закрывает оставшиеся fail-closed пробелы: точные целые в JCS, pinning upstream против SSRF, allowlist окружения, обязательная Linux-песочница в режиме enforce, Merkle-pin для `tools/list`, строгая проверка `inputSchema`, challenge для approval, эскалация IFC и детерминированный санитайзер ответов. Политики без новых полей остаются валидными. Профили каталога загружаются только через `wardgate init --profile`. Матрица покрытия: [docs/COVERAGE_MATRIX.md](docs/COVERAGE_MATRIX.md).
