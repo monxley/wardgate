@@ -145,6 +145,28 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+# Wait until the background sink is accepting connections. Starting the
+# readiness POST immediately races the listener on slower CI hosts.
+i=0
+ready=0
+while [ "$i" -lt 50 ]; do
+    if "$PYTHON" - "$SINK_PORT" >/dev/null 2>&1 <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", port), 0.2)
+s.close()
+PY
+    then
+        ready=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.1
+done
+if [ "$ready" -ne 1 ]; then
+    echo "demo failed: local sink did not start" >&2
+    exit 1
+fi
 # Prove the sink accepts a POST. Without wardgate, the later exfil URL would land here.
 "$PYTHON" - "$SINK_PORT" <<'PY'
 import sys, urllib.request
