@@ -1,0 +1,188 @@
+name: Release binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to publish or update
+        required: true
+        type: string
+      checkout_ref:
+        description: Git ref to build
+        required: true
+        type: string
+      mode:
+        description: create a GitHub Release or upload assets to an existing one
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ASSET_LIST: >-
+    wardgate-linux-x86_64
+    wardgate-linux-aarch64
+    wardgate-linux-x86_64-musl
+    wardgate-macos-aarch64
+    wardgate-macos-x86_64
+    wardgate-windows-x86_64.exe
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          MODE: ${{ inputs.mode }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            create|upload) ;;
+            *)
+              echo "mode must be create or upload, got: $MODE" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$TAG" =~ ^v[0-9] ]]; then
+            echo "tag must look like vMAJOR.MINOR.PATCH, got: $TAG" >&2
+            exit 1
+          fi
+          if [ "$MODE" = "upload" ]; then
+            if ! gh release view "$TAG" >/dev/null; then
+              echo "GitHub Release $TAG does not exist; refusing to create or retag" >&2
+              exit 1
+            fi
+          fi
+
+  build:
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: wardgate-linux-x86_64
+            bin: wardgate
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact: wardgate-linux-aarch64
+            bin: wardgate
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: wardgate-linux-x86_64-musl
+            bin: wardgate
+          - os: macos-26
+            target: aarch64-apple-darwin
+            artifact: wardgate-macos-aarch64
+            bin: wardgate
+          - os: macos-26-intel
+            target: x86_64-apple-darwin
+            artifact: wardgate-macos-x86_64
+            bin: wardgate
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: wardgate-windows-x86_64.exe
+            bin: wardgate.exe
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - name: Install aarch64 linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Preserve existing Linux assets when updating a release
+        if: inputs.mode == 'upload'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p existing
+          gh release download "$TAG" --dir existing --pattern 'wardgate-linux-*' || true
+          for asset in wardgate-linux-x86_64 wardgate-linux-aarch64 wardgate-linux-x86_64-musl; do
+            if [ -f "existing/$asset" ]; then
+              cp "existing/$asset" "dist/$asset"
+            fi
+          done
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          sha256sum $ASSET_LIST | tee SHA256SUMS
+          for asset in $ASSET_LIST; do
+            test -f "$asset"
+          done
+      - name: Create GitHub Release
+        if: inputs.mode == 'create'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            dist/wardgate-linux-x86_64
+            dist/wardgate-linux-aarch64
+            dist/wardgate-linux-x86_64-musl
+            dist/wardgate-macos-aarch64
+            dist/wardgate-macos-x86_64
+            dist/wardgate-windows-x86_64.exe
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+      - name: Upload assets to existing release
+        if: inputs.mode == 'upload'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            dist/wardgate-macos-aarch64 \
+            dist/wardgate-macos-x86_64 \
+            dist/wardgate-windows-x86_64.exe \
+            dist/SHA256SUMS \
+            --clobber
+          # Upload Linux assets only when the existing release is missing them.
+          for asset in wardgate-linux-x86_64 wardgate-linux-aarch64 wardgate-linux-x86_64-musl; do
+            if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
+              gh release upload "$TAG" "dist/$asset" --clobber
+            fi
+          done

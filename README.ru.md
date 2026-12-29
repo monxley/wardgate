@@ -27,13 +27,63 @@ flowchart TD
     G --> I["Подписанный checkpoint Ed25519 (C2SP tlog-checkpoint)"]
 ```
 
-## Быстрый старт
+## Установка
 
-Установка из этого checkout:
+Из crates.io:
+
+```sh
+cargo install wardgate
+```
+
+Из этого checkout:
 
 ```sh
 cargo install --locked --path .
 ```
+
+Готовые бинарники публикуются в [GitHub Releases](https://github.com/monxley/wardgate/releases). Скачайте файл для своей платформы и сверьте его с `SHA256SUMS`. Имена Linux-файлов остаются `wardgate-linux-x86_64`, `wardgate-linux-aarch64` и `wardgate-linux-x86_64-musl`.
+
+Linux `x86_64`:
+
+```sh
+tag=v0.6.1
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/wardgate-linux-x86_64"
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+chmod +x wardgate-linux-x86_64
+./wardgate-linux-x86_64 --version
+```
+
+Для Linux `aarch64` используйте `wardgate-linux-aarch64`. Статическая musl-сборка — `wardgate-linux-x86_64-musl`.
+
+macOS Apple Silicon (`wardgate-macos-aarch64`) и Intel (`wardgate-macos-x86_64`):
+
+```sh
+tag=v0.6.1
+asset=wardgate-macos-aarch64
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
+grep " ${asset}\$" SHA256SUMS | shasum -a 256 -c
+chmod +x "${asset}"
+"./${asset}" --version
+```
+
+Windows `x86_64` (`wardgate-windows-x86_64.exe`), из PowerShell:
+
+```powershell
+$tag = "v0.6.1"
+$asset = "wardgate-windows-x86_64.exe"
+Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/$asset" -OutFile $asset
+Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
+$expected = ((Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($asset))).Line -split '\s+')[0]
+$actual = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+if ($expected -ne $actual) { throw "SHA-256 mismatch for $asset" }
+.\$asset --version
+```
+
+Landlock, seccomp и изоляция network namespace работают только на Linux. На macOS и Windows для `wardgate wrap` в режиме enforce нужен `--allow-degraded-sandbox` (или `--observe`). Перезагрузка политики по `SIGHUP` доступна только на Unix.
+
+## Быстрый старт
 
 Создайте стартовую политику и прогоните её в режиме наблюдения до включения enforcement:
 
@@ -328,7 +378,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Релизные бинарники
 
-`.github/workflows/release.yml` собирает Linux-бинарники `x86_64`, `aarch64` и статический `x86_64-unknown-linux-musl` плюс `SHA256SUMS` при пуше тега `v*` и прикладывает их к GitHub Release. Это изменение не создаёт теги и не публикует релиз.
+`.github/workflows/release.yml` собирает Linux-бинарники `x86_64`, `aarch64` и статический `x86_64-unknown-linux-musl`, macOS `aarch64` и `x86_64`, Windows `x86_64`, а также `SHA256SUMS` по всем файлам при пуше тега `v*` и прикладывает их к GitHub Release. `.github/workflows/release-dispatch.yml` может дозагрузить недостающие файлы в уже существующий релиз с `--clobber` и не создаёт, не перемещает и не удаляет теги. Это изменение не создаёт теги и не публикует релиз.
 
 ## Проверка и ADR
 
