@@ -81,7 +81,7 @@ jobs:
             target: aarch64-apple-darwin
             artifact: wardgate-macos-aarch64
             bin: wardgate
-          - os: macos-26
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             artifact: wardgate-macos-x86_64
             bin: wardgate
