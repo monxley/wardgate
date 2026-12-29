@@ -128,6 +128,11 @@ def run_attack(args: argparse.Namespace) -> int:
         )
         print("agent: http_post dotenv contents to the local sink")
         print(f"gateway: {json.dumps(post, separators=(',', ':'))}")
+        if args.expect_allow:
+            if "error" in post:
+                print("control failed: http_post was denied", file=sys.stderr)
+                return 1
+            return 0
         if "error" not in post:
             print("demo failed: exfiltration was not blocked", file=sys.stderr)
             return 1
@@ -194,6 +199,7 @@ def main() -> int:
     attack.add_argument("--sink-port", default="")
     attack.add_argument("--stderr-log")
     attack.add_argument("--allow-degraded-sandbox", action="store_true")
+    attack.add_argument("--expect-allow", action="store_true")
 
     memory = sub.add_parser("memory")
     memory.add_argument("--wardmem", required=True)

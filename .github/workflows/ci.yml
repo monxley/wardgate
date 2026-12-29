@@ -47,6 +47,12 @@ jobs:
           set -euo pipefail
           export PATH="$HOME/.local/bin:$PATH"
           DEMO_PACE=0 ./demo/run.sh
+      - name: Run the sink control without session rules
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          DEMO_PACE=0 ./demo/run.sh --control
   release-targets:
     runs-on: ${{ matrix.os }}
     strategy:
