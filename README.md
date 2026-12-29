@@ -27,13 +27,63 @@ flowchart TD
     G --> I["Ed25519 Signed Checkpoint (C2SP tlog-checkpoint)"]
 ```
 
-## Quickstart
+## Install
 
-Install from this checkout:
+From crates.io:
+
+```sh
+cargo install wardgate
+```
+
+From this checkout:
 
 ```sh
 cargo install --locked --path .
 ```
+
+Prebuilt binaries are attached to [GitHub Releases](https://github.com/monxley/wardgate/releases). Download the asset for your platform and verify it against `SHA256SUMS` before use. Existing Linux asset names stay `wardgate-linux-x86_64`, `wardgate-linux-aarch64` and `wardgate-linux-x86_64-musl`.
+
+Linux `x86_64`:
+
+```sh
+tag=v0.6.1
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/wardgate-linux-x86_64"
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+chmod +x wardgate-linux-x86_64
+./wardgate-linux-x86_64 --version
+```
+
+Linux `aarch64` uses `wardgate-linux-aarch64`. The static musl build is `wardgate-linux-x86_64-musl`.
+
+macOS Apple Silicon (`wardgate-macos-aarch64`) and Intel (`wardgate-macos-x86_64`):
+
+```sh
+tag=v0.6.1
+asset=wardgate-macos-aarch64
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
+grep " ${asset}\$" SHA256SUMS | shasum -a 256 -c
+chmod +x "${asset}"
+"./${asset}" --version
+```
+
+Windows `x86_64` (`wardgate-windows-x86_64.exe`), from PowerShell:
+
+```powershell
+$tag = "v0.6.1"
+$asset = "wardgate-windows-x86_64.exe"
+Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/$asset" -OutFile $asset
+Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
+$expected = ((Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($asset))).Line -split '\s+')[0]
+$actual = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
+if ($expected -ne $actual) { throw "SHA-256 mismatch for $asset" }
+.\$asset --version
+```
+
+Landlock, seccomp and network-namespace isolation apply only on Linux. On macOS and Windows, `wardgate wrap` in enforce mode needs `--allow-degraded-sandbox` (or `--observe`). Policy reload on `SIGHUP` is Unix-only.
+
+## Quickstart
 
 Create a starter policy, then dry-run it before enforcing:
 
@@ -338,7 +388,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Release binaries
 
-`.github/workflows/release.yml` builds Linux `x86_64`, `aarch64` and static `x86_64-unknown-linux-musl` binaries plus `SHA256SUMS` when a `v*` tag is pushed and attaches them to the GitHub Release. This change does not create tags or publish a release.
+`.github/workflows/release.yml` builds Linux `x86_64`, `aarch64` and static `x86_64-unknown-linux-musl` binaries, macOS `aarch64` and `x86_64`, and Windows `x86_64`, plus `SHA256SUMS` covering every asset, when a `v*` tag is pushed and attaches them to the GitHub Release. `.github/workflows/release-dispatch.yml` can upload missing assets to an existing release with `--clobber` and does not create, move or delete tags. This change does not create tags or publish a release.
 
 ## Verification & ADRs
 

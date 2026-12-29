@@ -2,12 +2,14 @@ use crate::policy::schema::Sandbox;
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
+
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
 
 #[cfg(target_os = "linux")]
 thread_local! {
@@ -108,6 +110,9 @@ pub fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
                 parent.display()
             );
         }
+        if let Some(found) = resolve_existing_program(&raw) {
+            return Ok(found);
+        }
         return Ok(raw);
     }
     let Some(path) = std::env::var_os("PATH") else {
@@ -117,8 +122,7 @@ pub fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
         if dir.as_os_str().is_empty() || path_is_world_writable(&dir) {
             continue;
         }
-        let candidate = dir.join(&raw);
-        if candidate.is_file() {
+        if let Some(candidate) = resolve_existing_program(&dir.join(&raw)) {
             return Ok(candidate);
         }
     }
@@ -126,6 +130,24 @@ pub fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
         "could not resolve {} on a non-world-writable PATH entry",
         raw.display()
     )
+}
+
+fn resolve_existing_program(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if candidate.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = candidate.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn verify_binary_sha256(program: &Path, expected: &str) -> anyhow::Result<()> {
@@ -332,6 +354,10 @@ pub fn configure_with_network(
 }
 
 fn harden_child(cmd: &mut Command) {
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
     #[cfg(unix)]
     {
         unsafe {

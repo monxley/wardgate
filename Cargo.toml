@@ -2,8 +2,18 @@
 name = "wardgate"
 version = "0.6.1"
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Single-binary MCP and AI agent security gateway"
+repository = "https://github.com/monxley/wardgate"
+homepage = "https://github.com/monxley/wardgate"
+readme = "README.md"
+keywords = ["mcp", "security", "sandbox", "proxy", "gateway"]
+categories = ["command-line-utilities", "network-programming"]
+exclude = [
+    ".github/",
+    "docs/assets/",
+]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -30,10 +40,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 ipnet = "2"
-libc = "0.2"
 async-trait = "0.1"
 tokio-util = {version = "0.7", features = ["codec","io"]}
 futures-util = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"

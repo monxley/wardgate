@@ -71,6 +71,10 @@ fn permission_check(path: &Path) -> Check {
                     };
                 }
             }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+            }
             Check {
                 level: Level::Ok,
                 name: "permissions",

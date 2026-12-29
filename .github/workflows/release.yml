@@ -4,65 +4,13 @@ on:
     tags:
       - "v*"
 permissions:
-  contents: write
+  contents: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            artifact: wardgate-linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            artifact: wardgate-linux-aarch64
-          - target: x86_64-unknown-linux-musl
-            artifact: wardgate-linux-x86_64-musl
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - run: rustup target add ${{ matrix.target }}
-      - name: Install aarch64 linker
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
-      - name: Install musl toolchain
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --locked --release --target ${{ matrix.target }}
-      - name: Stage artifact
-        run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/wardgate" "dist/${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
-  checksums:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Write SHA256SUMS
-        working-directory: dist
-        run: sha256sum wardgate-linux-x86_64 wardgate-linux-aarch64 wardgate-linux-x86_64-musl | tee SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SHA256SUMS
-          path: dist/SHA256SUMS
-      - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/wardgate-linux-x86_64
-            dist/wardgate-linux-aarch64
-            dist/wardgate-linux-x86_64-musl
-            dist/SHA256SUMS
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+  binaries:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      tag: ${{ github.ref_name }}
+      checkout_ref: ${{ github.ref }}
+      mode: create
