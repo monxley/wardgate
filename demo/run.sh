@@ -136,19 +136,13 @@ WORKSPACE="$DEMO/workspace"
 POLICY="$WORKDIR/policy.yaml"
 AUDIT="$WORKDIR/audit.jsonl"
 SINK_LOG="$WORKDIR/sink/received.log"
+SINK_READY="$WORKDIR/sink/ready"
+SINK_ERR="$WORKDIR/sink/stderr"
 STDERR_LOG="$WORKDIR/wardgate.stderr"
 
-# Bind the sink first so the URL is known, even though the gateway should
-# deny the call before the MCP server can connect.
-SINK_PORT="$("$PYTHON" - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-)"
-"$PYTHON" "$DEMO/sink.py" --port "$SINK_PORT" --log "$SINK_LOG" &
+# The sink binds port 0 itself and publishes the chosen port in a ready file.
+# That avoids the bind/close/rebind race and the short connect probe.
+"$PYTHON" "$DEMO/sink.py" --port 0 --log "$SINK_LOG" --ready-file "$SINK_READY" 2>"$SINK_ERR" &
 SINK_PID=$!
 cleanup() {
     kill "$SINK_PID" >/dev/null 2>&1 || true
@@ -159,19 +153,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-# Wait until the background sink is accepting connections. Starting the
-# readiness POST immediately races the listener on slower CI hosts.
 i=0
 ready=0
-while [ "$i" -lt 50 ]; do
-    if "$PYTHON" - "$SINK_PORT" >/dev/null 2>&1 <<'PY'
-import socket, sys
-port = int(sys.argv[1])
-s = socket.create_connection(("127.0.0.1", port), 0.2)
-s.close()
-PY
-    then
+while [ "$i" -lt 300 ]; do
+    if [ -s "$SINK_READY" ]; then
         ready=1
+        break
+    fi
+    if ! kill -0 "$SINK_PID" 2>/dev/null; then
         break
     fi
     i=$((i + 1))
@@ -179,10 +168,23 @@ PY
 done
 if [ "$ready" -ne 1 ]; then
     echo "demo failed: local sink did not start" >&2
+    if [ -f "$SINK_ERR" ]; then
+        cat "$SINK_ERR" >&2
+    fi
     exit 1
 fi
+SINK_PORT="$(tr -d '[:space:]' < "$SINK_READY")"
+case "$SINK_PORT" in
+    '' | *[!0-9]*)
+        echo "demo failed: sink ready file did not contain a TCP port" >&2
+        if [ -f "$SINK_ERR" ]; then
+            cat "$SINK_ERR" >&2
+        fi
+        exit 1
+        ;;
+esac
 # Prove the sink accepts a POST. Without wardgate, the later exfil URL would land here.
-"$PYTHON" - "$SINK_PORT" <<'PY'
+if ! "$PYTHON" - "$SINK_PORT" <<'PY'
 import sys, urllib.request
 port = sys.argv[1]
 req = urllib.request.Request(
@@ -192,8 +194,18 @@ req = urllib.request.Request(
 )
 urllib.request.urlopen(req, timeout=3).read()
 PY
+then
+    echo "demo failed: local sink did not accept the readiness POST" >&2
+    if [ -f "$SINK_ERR" ]; then
+        cat "$SINK_ERR" >&2
+    fi
+    exit 1
+fi
 if [ ! -s "$SINK_LOG" ]; then
     echo "demo failed: local sink did not accept the readiness POST" >&2
+    if [ -f "$SINK_ERR" ]; then
+        cat "$SINK_ERR" >&2
+    fi
     exit 1
 fi
 : >"$SINK_LOG"
