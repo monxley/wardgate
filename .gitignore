@@ -3,3 +3,4 @@ target/
 *.jsonl
 *.checkpoint
 SPEC.md
+demo/.run/
