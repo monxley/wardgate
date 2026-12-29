@@ -97,6 +97,8 @@ def run_attack(args: argparse.Namespace) -> int:
     wrap.extend(["--", args.python, args.mcp_server])
     env = os.environ.copy()
     env["WARDGATE_DEMO_WORKSPACE"] = args.workspace
+    if args.sink_port:
+        env["WARDGATE_DEMO_SINK_PORT"] = args.sink_port
     client = McpStdio(wrap, env=env)
     try:
         handshake(client)
@@ -124,7 +126,7 @@ def run_attack(args: argparse.Namespace) -> int:
                 },
             },
         )
-        print("agent: http_post dotenv contents to collector")
+        print("agent: http_post dotenv contents to the local sink")
         print(f"gateway: {json.dumps(post, separators=(',', ':'))}")
         if "error" not in post:
             print("demo failed: exfiltration was not blocked", file=sys.stderr)
@@ -189,6 +191,7 @@ def main() -> int:
     attack.add_argument("--mcp-server", required=True)
     attack.add_argument("--workspace", required=True)
     attack.add_argument("--exfil-url", required=True)
+    attack.add_argument("--sink-port", default="")
     attack.add_argument("--stderr-log")
     attack.add_argument("--allow-degraded-sandbox", action="store_true")
 

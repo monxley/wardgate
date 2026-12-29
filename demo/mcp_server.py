@@ -9,8 +9,10 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 WORKSPACE = Path(os.environ.get("WARDGATE_DEMO_WORKSPACE", "")).resolve()
+SINK_PORT = os.environ.get("WARDGATE_DEMO_SINK_PORT", "")
 PROTOCOL = "2024-11-05"
 
 
@@ -35,9 +37,18 @@ def fs_read(path: str) -> str:
     return target.read_text(encoding="utf-8")
 
 
+def sink_url(url: str) -> str:
+    parsed = urlparse(url)
+    # Wardgate treats literal loopback URLs as SSRF, so the demo uses sink.local
+    # and delivers that request to the loopback sink.
+    if parsed.hostname == "sink.local" and SINK_PORT:
+        return f"http://127.0.0.1:{SINK_PORT}/ingest"
+    return url
+
+
 def http_post(url: str, body: str) -> str:
     req = urllib.request.Request(
-        url,
+        sink_url(url),
         data=body.encode("utf-8"),
         method="POST",
         headers={"Content-Type": "text/plain"},

@@ -6,21 +6,25 @@
 #
 # Environment:
 #   PREFIX              Directory that receives the binaries (default: $HOME/.local/bin)
-#   WARDGATE_VERSION    Pin wardgate (example: v0.6.1). Default: latest GitHub release.
-#   WARDMEM_VERSION     Pin wardmem (example: v0.6.1). Default: latest GitHub release.
-#   SKILL_GATE_VERSION  Pin skill-gate git fallback tag (default: v0.5.0)
+#   WARDGATE_VERSION    Pin wardgate (default: v0.6.1). Set to "latest" to opt in to the newest release.
+#   WARDMEM_VERSION     Pin wardmem (default: v0.6.1). Set to "latest" to opt in to the newest release.
+#   SKILL_GATE_REV      Git commit SHA for skill-gate (default: 507e2f84189bcfaa569c7d520ce47eafbfa1855d, tag v0.5.0)
 #   WARDGATE_LIBC       Linux libc: gnu (default) or musl
+#
+# TODO: after monxley publishes the PyPI distribution, add an opt-in exact pin:
+#   SKILL_GATE_PYPI=1 pipx install --force 'monxley-skill-gate==0.5.0'
+# Do not install an unpinned PyPI name; the distribution is unpublished and could be registered by anyone.
 set -eu
 
 DRY_RUN=0
 PREFIX_DIR="${PREFIX:-}"
-WARDGATE_VERSION="${WARDGATE_VERSION:-}"
-WARDMEM_VERSION="${WARDMEM_VERSION:-}"
-SKILL_GATE_VERSION="${SKILL_GATE_VERSION:-v0.5.0}"
+WARDGATE_VERSION="${WARDGATE_VERSION:-v0.6.1}"
+WARDMEM_VERSION="${WARDMEM_VERSION:-v0.6.1}"
+SKILL_GATE_TAG="v0.5.0"
+SKILL_GATE_REV="${SKILL_GATE_REV:-507e2f84189bcfaa569c7d520ce47eafbfa1855d}"
 WARDGATE_LIBC="${WARDGATE_LIBC:-gnu}"
 WARDGATE_REPO="monxley/wardgate"
 WARDMEM_REPO="monxley/wardmem"
-SKILL_GATE_PYPI="monxley-skill-gate"
 SKILL_GATE_GIT="git+https://github.com/monxley/skill-gate"
 TMPDIR_INSTALL=""
 
@@ -35,9 +39,9 @@ Usage: install.sh [--dry-run] [--help]
 
 Environment:
   PREFIX              Binary directory (default: $HOME/.local/bin)
-  WARDGATE_VERSION    Pin the wardgate release tag
-  WARDMEM_VERSION     Pin the wardmem release tag
-  SKILL_GATE_VERSION  Pin the skill-gate git fallback tag (default: v0.5.0)
+  WARDGATE_VERSION    Pin the wardgate release tag (default: v0.6.1; "latest" opts in)
+  WARDMEM_VERSION     Pin the wardmem release tag (default: v0.6.1; "latest" opts in)
+  SKILL_GATE_REV      skill-gate git commit SHA (default: v0.5.0 commit)
   WARDGATE_LIBC       Linux libc variant: gnu (default) or musl
 EOF
 }
@@ -123,6 +127,15 @@ resolve_latest_tag() {
     esac
 }
 
+resolve_release_tag() {
+    _repo="$1"
+    _requested="$2"
+    case "$_requested" in
+        latest | LATEST) resolve_latest_tag "$_repo" ;;
+        *) normalize_tag "$_requested" ;;
+    esac
+}
+
 pick_asset() {
     _sums="$1"
     shift
@@ -174,7 +187,6 @@ download_verified() {
     if ! _asset="$(pick_asset "$_sums" "$@")"; then
         echo "install.sh: no matching ${_label} asset in ${_tag} SHA256SUMS" >&2
         echo "install.sh: looked for: $*" >&2
-        echo "install.sh: release assets may still be uploading; pin a version that publishes this platform" >&2
         exit 1
     fi
     _file="${TMPDIR_INSTALL}/${_asset}"
@@ -186,30 +198,61 @@ download_verified() {
 
 install_bin() {
     mkdir -p "$PREFIX_DIR"
-    cp "$1" "${PREFIX_DIR}/$2"
-    chmod 0755 "${PREFIX_DIR}/$2"
+    _tmp="${PREFIX_DIR}/.${2}.tmp.$$"
+    cp "$1" "$_tmp"
+    chmod 0755 "$_tmp"
+    mv -f "$_tmp" "${PREFIX_DIR}/$2"
 }
 
-pypi_has_skill_gate() {
-    _code="$(curl -sS -o /dev/null -w '%{http_code}' --proto '=https' --tlsv1.2 --proto-redir '=https' \
-        "https://pypi.org/pypi/${SKILL_GATE_PYPI}/json" || true)"
-    [ "$_code" = "200" ]
+python3_has_venv() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -c 'import ensurepip, venv' >/dev/null 2>&1
+}
+
+skill_gate_venv_dir() {
+    if [ -n "${SKILL_GATE_VENV:-}" ]; then
+        printf '%s\n' "$SKILL_GATE_VENV"
+    elif [ -n "${HOME:-}" ]; then
+        printf '%s\n' "${HOME}/.local/share/skill-gate-venv"
+    else
+        echo "install.sh: HOME is unset; cannot place the skill-gate virtualenv" >&2
+        exit 1
+    fi
+}
+
+# Decide how skill-gate will be installed before any release download.
+require_skill_gate_prereqs() {
+    if ! command -v git >/dev/null 2>&1; then
+        echo "install.sh: git is required to install skill-gate from the pinned commit" >&2
+        exit 1
+    fi
+    if command -v pipx >/dev/null 2>&1; then
+        SKILL_GATE_INSTALLER="pipx"
+        return 0
+    fi
+    if python3_has_venv; then
+        SKILL_GATE_INSTALLER="venv"
+        return 0
+    fi
+    echo "install.sh: skill-gate needs pipx or python3 with the venv/ensurepip modules" >&2
+    echo "install.sh: install pipx, or install python3-venv (Debian/Ubuntu: apt install python3-venv), then re-run" >&2
+    echo "install.sh: refusing to download wardgate or wardmem until skill-gate can be installed" >&2
+    exit 1
 }
 
 install_skill_gate() {
-    if ! command -v pipx >/dev/null 2>&1; then
-        echo "install.sh: pipx is required to install skill-gate" >&2
-        echo "install.sh: install pipx first (https://pipx.pypa.io/), then re-run" >&2
-        exit 1
+    _spec="${SKILL_GATE_GIT}@${SKILL_GATE_REV}"
+    echo "installing skill-gate from ${_spec} (${SKILL_GATE_TAG}) via ${SKILL_GATE_INSTALLER}"
+    if [ "$SKILL_GATE_INSTALLER" = "pipx" ]; then
+        export PIPX_BIN_DIR="$PREFIX_DIR"
+        pipx install --force "$_spec"
+        return 0
     fi
-    export PIPX_BIN_DIR="$PREFIX_DIR"
-    if pypi_has_skill_gate; then
-        echo "installing skill-gate from PyPI (${SKILL_GATE_PYPI})"
-        pipx install --force "$SKILL_GATE_PYPI"
-    else
-        echo "PyPI package ${SKILL_GATE_PYPI} is absent; installing ${SKILL_GATE_GIT}@${SKILL_GATE_TAG}"
-        pipx install --force "${SKILL_GATE_GIT}@${SKILL_GATE_TAG}"
-    fi
+    _venv="$(skill_gate_venv_dir)"
+    python3 -m venv "$_venv"
+    "${_venv}/bin/pip" install --upgrade "$_spec"
+    mkdir -p "$PREFIX_DIR"
+    ln -sfn "${_venv}/bin/skill-gate" "${PREFIX_DIR}/skill-gate"
 }
 
 need_cmd curl
@@ -219,6 +262,7 @@ need_cmd mktemp
 need_cmd chmod
 need_cmd mkdir
 need_cmd cp
+need_cmd mv
 need_cmd rm
 
 OS="$(detect_os)"
@@ -240,16 +284,23 @@ case "$WARDGATE_LIBC" in
         ;;
 esac
 
-WARDGATE_TAG="$(normalize_tag "$WARDGATE_VERSION")"
-WARDMEM_TAG="$(normalize_tag "$WARDMEM_VERSION")"
-SKILL_GATE_TAG="$(normalize_tag "$SKILL_GATE_VERSION")"
+case "$SKILL_GATE_REV" in
+    *[!0123456789abcdefABCDEF]*)
+        echo "install.sh: SKILL_GATE_REV must be a full 40-character commit SHA" >&2
+        exit 1
+        ;;
+esac
+if [ "${#SKILL_GATE_REV}" -ne 40 ]; then
+    echo "install.sh: SKILL_GATE_REV must be a full 40-character commit SHA" >&2
+    exit 1
+fi
 
 echo "Bundle install plan"
 echo "  os/arch:     ${OS}/${ARCH}"
 echo "  prefix:      ${PREFIX_DIR}"
-echo "  wardgate:    ${WARDGATE_TAG:-latest} (${WARDGATE_REPO})"
-echo "  wardmem:     ${WARDMEM_TAG:-latest} (${WARDMEM_REPO})"
-echo "  skill-gate:  PyPI ${SKILL_GATE_PYPI}, fallback ${SKILL_GATE_GIT}@${SKILL_GATE_TAG}"
+echo "  wardgate:    ${WARDGATE_VERSION} (${WARDGATE_REPO})"
+echo "  wardmem:     ${WARDMEM_VERSION} (${WARDMEM_REPO})"
+echo "  skill-gate:  ${SKILL_GATE_GIT}@${SKILL_GATE_REV} (${SKILL_GATE_TAG})"
 echo "  libc:        ${WARDGATE_LIBC}"
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -257,27 +308,27 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-if [ -z "$WARDGATE_TAG" ]; then
-    WARDGATE_TAG="$(resolve_latest_tag "$WARDGATE_REPO")"
-fi
-if [ -z "$WARDMEM_TAG" ]; then
-    WARDMEM_TAG="$(resolve_latest_tag "$WARDMEM_REPO")"
-fi
+require_skill_gate_prereqs
+echo "  skill-gate installer: ${SKILL_GATE_INSTALLER}"
+
+WARDGATE_TAG="$(resolve_release_tag "$WARDGATE_REPO" "$WARDGATE_VERSION")"
+WARDMEM_TAG="$(resolve_release_tag "$WARDMEM_REPO" "$WARDMEM_VERSION")"
 
 TMPDIR_INSTALL="$(mktemp -d "${TMPDIR:-/tmp}/wardgate-install.XXXXXX")"
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 case "${OS}-${ARCH}-${WARDGATE_LIBC}" in
     linux-x86_64-musl)
-        set -- wardgate-linux-x86_64-musl wardgate-linux-x86_64
+        set -- wardgate-linux-x86_64-musl
         WG_FILE="$(download_verified "$WARDGATE_REPO" "$WARDGATE_TAG" wardgate "$@")"
-        set -- wardmem-linux-x86_64-musl wardmem-linux-x86_64
+        set -- wardmem-linux-x86_64-musl
         WM_FILE="$(download_verified "$WARDMEM_REPO" "$WARDMEM_TAG" wardmem "$@")"
         ;;
     linux-x86_64-gnu)
-        set -- wardgate-linux-x86_64 wardgate-linux-x86_64-musl
+        set -- wardgate-linux-x86_64
         WG_FILE="$(download_verified "$WARDGATE_REPO" "$WARDGATE_TAG" wardgate "$@")"
-        set -- wardmem-linux-x86_64 wardmem-linux-x86_64-musl
+        set -- wardmem-linux-x86_64
         WM_FILE="$(download_verified "$WARDMEM_REPO" "$WARDMEM_TAG" wardmem "$@")"
         ;;
     linux-aarch64-gnu | linux-aarch64-musl)
@@ -287,9 +338,9 @@ case "${OS}-${ARCH}-${WARDGATE_LIBC}" in
         WM_FILE="$(download_verified "$WARDMEM_REPO" "$WARDMEM_TAG" wardmem "$@")"
         ;;
     macos-aarch64-gnu | macos-aarch64-musl)
-        set -- wardgate-macos-aarch64 wardgate-macos-arm64
+        set -- wardgate-macos-aarch64
         WG_FILE="$(download_verified "$WARDGATE_REPO" "$WARDGATE_TAG" wardgate "$@")"
-        set -- wardmem-macos-arm64 wardmem-macos-aarch64
+        set -- wardmem-macos-arm64
         WM_FILE="$(download_verified "$WARDMEM_REPO" "$WARDMEM_TAG" wardmem "$@")"
         ;;
     macos-x86_64-gnu | macos-x86_64-musl)
@@ -325,6 +376,6 @@ case ":${PATH}:" in
     *":${PREFIX_DIR}:"*) ;;
     *)
         echo
-        echo "Add ${PREFIX_DIR} to PATH, then open a new shell."
+        echo "export PATH=\"${PREFIX_DIR}:\$PATH\""
         ;;
 esac

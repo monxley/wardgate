@@ -12,10 +12,14 @@
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/monxley/wardgate/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+git clone https://github.com/monxley/wardgate && cd wardgate
 ./demo/run.sh
 ```
 
 Установщик кладёт `wardgate`, `wardmem` и `skill-gate` в `~/.local/bin` после сверки каждого бинарника с `SHA256SUMS`. Демо сканирует опасный skill, даёт скриптовому агенту прочитать синтетический `.env`, блокирует исходящий POST, затем записывает и проверяет решение в wardmem. Подробности: [demo/README.ru.md](demo/README.ru.md).
+
+`SHA256SUMS` защищает целостность загрузки; подлинность сейчас опирается на аккаунт GitHub monxley. Подпись `SHA256SUMS` запланирована.
 
 ![Демо Wardgate: skill-gate помечает webhook-helper, шлюз редактирует синтетический ключ из dotenv, блокирует эксфильтрацию, wardmem проверяет цепочку аудита](demo/assets/demo.gif)
 

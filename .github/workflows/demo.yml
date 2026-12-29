@@ -20,26 +20,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - run: cargo build --locked --release
       - name: Install bundle tools for the recording
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
           sudo apt-get update
-          sudo apt-get install -y pipx ffmpeg
-          pipx install "git+https://github.com/monxley/skill-gate@v0.5.0"
-          if curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
-              -o /tmp/wardmem "https://github.com/monxley/wardmem/releases/download/v0.6.1/wardmem-linux-x86_64"; then
-            curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
-              -o /tmp/wardmem.SHA256SUMS "https://github.com/monxley/wardmem/releases/download/v0.6.1/SHA256SUMS"
-            grep '  wardmem-linux-x86_64$' /tmp/wardmem.SHA256SUMS | sha256sum -c -
-            install -m 0755 /tmp/wardmem "$HOME/.local/bin/wardmem"
-          else
-            cargo install --git https://github.com/monxley/wardmem --tag v0.6.1 --locked
-          fi
-          install -m 0755 target/release/wardgate "$HOME/.local/bin/wardgate"
+          sudo apt-get install -y pipx ffmpeg git
+          export PATH="$HOME/.local/bin:$PATH"
+          sh install.sh
       - name: Install VHS
         run: |
           set -euo pipefail

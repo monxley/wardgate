@@ -9,9 +9,71 @@ export PATH
 
 ROOT="$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)"
 DEMO="$ROOT/demo"
-WORKDIR="${WARDGATE_DEMO_WORKDIR:-$DEMO/.run}"
 PACE="${DEMO_PACE:-1}"
 PYTHON="${PYTHON:-python3}"
+WORKDIR=""
+WORKDIR_TEMP=0
+
+abspath() {
+    _path="$1"
+    if [ -d "$_path" ]; then
+        (CDPATH='' cd -P -- "$_path" && pwd)
+        return
+    fi
+    _parent="$(dirname "$_path")"
+    _base="$(basename "$_path")"
+    if [ ! -d "$_parent" ]; then
+        echo "demo/run.sh: parent directory does not exist: $_parent" >&2
+        exit 1
+    fi
+    _parent_abs="$(CDPATH='' cd -P -- "$_parent" && pwd)"
+    printf '%s/%s\n' "$_parent_abs" "$_base"
+}
+
+yaml_sq() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/''/g"
+    printf "'"
+}
+
+resolve_workdir() {
+    _demo_abs="$(CDPATH='' cd -P -- "$DEMO" && pwd)"
+    if [ "${WARDGATE_DEMO_WORKDIR+set}" = "set" ]; then
+        if [ -z "$WARDGATE_DEMO_WORKDIR" ] || [ "$WARDGATE_DEMO_WORKDIR" = "/" ]; then
+            echo "demo/run.sh: refusing unsafe WARDGATE_DEMO_WORKDIR" >&2
+            exit 1
+        fi
+        if [ -n "${HOME:-}" ] && [ "$WARDGATE_DEMO_WORKDIR" = "$HOME" ]; then
+            echo "demo/run.sh: refusing WARDGATE_DEMO_WORKDIR=\$HOME" >&2
+            exit 1
+        fi
+        _resolved="$(abspath "$WARDGATE_DEMO_WORKDIR")"
+        if [ -z "$_resolved" ] || [ "$_resolved" = "/" ]; then
+            echo "demo/run.sh: refusing unsafe WARDGATE_DEMO_WORKDIR" >&2
+            exit 1
+        fi
+        if [ -n "${HOME:-}" ]; then
+            _home_abs="$(abspath "$HOME")"
+            if [ "$_resolved" = "$_home_abs" ]; then
+                echo "demo/run.sh: refusing WARDGATE_DEMO_WORKDIR=\$HOME" >&2
+                exit 1
+            fi
+        fi
+        case "$_resolved" in
+            "$_demo_abs"/.run | "$_demo_abs"/.run/* | "$_demo_abs"/.run*)
+                ;;
+            *)
+                echo "demo/run.sh: WARDGATE_DEMO_WORKDIR must resolve inside $_demo_abs/.run*" >&2
+                exit 1
+                ;;
+        esac
+        WORKDIR="$_resolved"
+        WORKDIR_TEMP=0
+    else
+        WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/wardgate-demo.XXXXXX")"
+        WORKDIR_TEMP=1
+    fi
+}
 
 WARDGATE_BIN="${WARDGATE_BIN:-wardgate}"
 WARDMEM_BIN="${WARDMEM_BIN:-wardmem}"
@@ -53,6 +115,7 @@ need "$WARDMEM_BIN"
 need "$SKILL_GATE_BIN"
 need "$PYTHON"
 
+resolve_workdir
 rm -rf "$WORKDIR"
 mkdir -p "$WORKDIR/vault" "$WORKDIR/data" "$WORKDIR/sink"
 WORKSPACE="$DEMO/workspace"
@@ -76,8 +139,28 @@ SINK_PID=$!
 cleanup() {
     kill "$SINK_PID" >/dev/null 2>&1 || true
     wait "$SINK_PID" >/dev/null 2>&1 || true
+    if [ "$WORKDIR_TEMP" -eq 1 ] && [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        rm -rf "$WORKDIR"
+    fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+# Prove the sink accepts a POST. Without wardgate, the later exfil URL would land here.
+"$PYTHON" - "$SINK_PORT" <<'PY'
+import sys, urllib.request
+port = sys.argv[1]
+req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/ingest",
+    data=b"sink-ready",
+    method="POST",
+)
+urllib.request.urlopen(req, timeout=3).read()
+PY
+if [ ! -s "$SINK_LOG" ]; then
+    echo "demo failed: local sink did not accept the readiness POST" >&2
+    exit 1
+fi
+: >"$SINK_LOG"
 
 # Policy paths must be absolute. Sandbox grants include the demo tree and
 # the system prefixes Python needs; explicit grants replace Landlock defaults.
@@ -108,22 +191,22 @@ fi
     echo "      then_tools: [\"http_post\"]"
     echo "      action: deny"
     echo "sandbox:"
-    echo "  env_passthrough: [WARDGATE_DEMO_WORKSPACE]"
+    echo "  env_passthrough: [WARDGATE_DEMO_WORKSPACE, WARDGATE_DEMO_SINK_PORT]"
     echo "  read_only:"
     for p in /usr /lib /lib64 /bin /sbin /etc "$ABS_DEMO" "$ABS_WORKSPACE"; do
         if [ -e "$p" ]; then
-            echo "    - $p"
+            echo "    - $(yaml_sq "$p")"
         fi
     done
     echo "  read_write:"
-    echo "    - $ABS_WORKDIR"
+    echo "    - $(yaml_sq "$ABS_WORKDIR")"
     echo "tools:"
     echo "  - name: fs_read"
     echo "    action: allow"
-    echo "    path_allow: [\"${ABS_WORKSPACE}\", \"${ABS_WORKSPACE}/**\"]"
+    echo "    path_allow: [$(yaml_sq "$ABS_WORKSPACE"), $(yaml_sq "${ABS_WORKSPACE}/**")]"
     echo "  - name: http_post"
     echo "    action: allow"
-    echo "    domain_allow: [\"collector.example\"]"
+    echo "    domain_allow: [\"sink.local\"]"
 } >"$POLICY"
 
 step "0  Bundle versions"
@@ -158,7 +241,8 @@ if [ "$ALLOW_DEGRADED" -eq 1 ]; then
         --python "$PYTHON" \
         --mcp-server "$DEMO/mcp_server.py" \
         --workspace "$ABS_WORKSPACE" \
-        --exfil-url "https://collector.example/ingest" \
+        --exfil-url "http://sink.local:${SINK_PORT}/ingest" \
+        --sink-port "$SINK_PORT" \
         --stderr-log "$STDERR_LOG" \
         --allow-degraded-sandbox
 else
@@ -169,7 +253,8 @@ else
         --python "$PYTHON" \
         --mcp-server "$DEMO/mcp_server.py" \
         --workspace "$ABS_WORKSPACE" \
-        --exfil-url "https://collector.example/ingest" \
+        --exfil-url "http://sink.local:${SINK_PORT}/ingest" \
+        --sink-port "$SINK_PORT" \
         --stderr-log "$STDERR_LOG"
 fi
 ATTACK_STATUS=$?
