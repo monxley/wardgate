@@ -128,9 +128,12 @@ Target direction, not a promise:
    `method <name> denied by wardgate policy; allow it via methods_allow`.
    `prompts/get` and `completion/complete` are authorized like `tools/call`,
    using the prompt or completion name as the tool name. Lifecycle methods
-   `initialize`, `ping`, `notifications/*`, `tools/list`, `resources/list`,
+   `initialize`, `ping`, `tools/list`, `resources/list`,
    `resources/templates/list`, `prompts/list` and `logging/setLevel` stay
-   forwarded. `prompts/list` is lifecycle; `prompts/get` is not.
+   forwarded. Spec notifications without an `id` stay forwarded. A
+   notification that carries an `id` is denied unless listed in
+   `methods_allow`. `prompts/get` is matched as `prompt:<name>` and
+   `completion/complete` as `completion:<ref>`.
 2. **Response redaction default.** Policies that relied on the schema
    default `false` must set `redact_secrets_in_responses: false`
    explicitly to keep the old behaviour.

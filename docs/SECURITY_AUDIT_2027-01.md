@@ -89,7 +89,7 @@ Fixed in this pull request: A1, A2, A7, A8, A9, A10, A11, A12, A13 (warning), A2
 
 Left for 0.7.0 because they are breaking or debatable: A3, A4, A5, A6, A13 (readyz/audit), A14, A15, A16, A17, A18, A21, A22, A23, A32, A34.
 
-Session identifiers from `mcp-session-id` are now validated and scoped to the client. A flood of session ids taints only the overflowing key for that client. Loopback listeners remain reachable by every local user on a multi-user host; loopback is not authentication.
+Session identifiers from `mcp-session-id` are now validated and scoped to the client. Overflow or TTL expiry tombstones that key until session DELETE, so the same id cannot return as a clean session. Tombstone storage is capped; further unknown ids are denied without allocating state. Loopback listeners remain reachable by every local user on a multi-user host; loopback is not authentication.
 
 ## Degraded sandbox
 

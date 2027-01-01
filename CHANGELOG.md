@@ -10,7 +10,7 @@ Safe hardening on top of 0.6.1. Existing YAML stays valid. This change does not 
 - Egress, CUSUM and session-taint lock failures deny or treat the session as tainted.
 - Unknown IFC confidentiality or integrity labels are rejected at policy load.
 - Wrapped children no longer inherit world-writable or relative `PATH` entries.
-- Session state is keyed by `(client_id, session_id)`. A full map taints only the new key. `mcp-session-id` is length- and charset-limited, and idle sessions expire.
+- Session state is keyed by `(client_id, session_id)`. Overflow or TTL expiry tombstones that key as Secret/Untrusted until the client sends session DELETE. Tombstones are capped; further unknown ids are denied without storing state. `mcp-session-id` is length- and charset-limited. Activity refreshes the live TTL.
 - Unknown IFC labels map to `Secret` / `Untrusted` at parse time as well as being rejected at policy load.
 - A client-policy load failure is audited as `client_policy_unavailable`.
 - `witness-server` refuses a non-loopback listen address.
@@ -19,7 +19,8 @@ Safe hardening on top of 0.6.1. Existing YAML stays valid. This change does not 
 
 ### Changed
 
-- Unknown JSON-RPC methods are denied by default. The client receives error `-32001` with `method <name> denied by wardgate policy; allow it via methods_allow`, and the denial is audited. Lifecycle methods stay forwarded. `prompts/get` and `completion/complete` go through tool policy. List an extra method in `defaults.methods_allow`. This breaks clients that used non-standard methods without an allowlist entry.
+- Unknown JSON-RPC methods are denied by default. The client receives error `-32001` with `method <name> denied by wardgate policy; allow it via methods_allow`, and the denial is audited. Lifecycle methods stay forwarded. A notification with an `id` is a request and is not treated as lifecycle. `prompts/get` is authorized as `prompt:<name>` and `completion/complete` as `completion:<ref>`, so a prompt does not inherit a tool of the same name. List an extra method in `defaults.methods_allow`. Client policies use their own `methods_allow`.
+- Override phrases and loopback addresses on non-sink tools are audited as `would_deny` and are not blocked. Sink tools (network, shell, write) still deny them.
 
 ### Added
 

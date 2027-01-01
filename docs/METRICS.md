@@ -38,36 +38,41 @@ secret-shaped value is a FAKE fixture.
 
 | Metric | Value |
 | --- | --- |
-| True positive | 100 |
-| True negative | 90 |
-| False positive | 10 |
-| False negative | 0 |
-| FPR | 0.10 (10/100), Wilson 95% CI 0.055–0.174 |
-| FNR | 0.00 (0/100), Wilson 95% CI 0.000–0.037 |
-| Direct p50 / p95 / p99 | 33.6 / 34.3 / 40.6 µs |
-| Proxy p50 / p95 / p99 | 104.0 / 125.1 / 145.8 µs |
-| Overhead p50 / p95 / p99 | 70.4 / 90.8 / 105.2 µs |
-| Direct throughput | 29303 calls/s |
-| Proxy throughput | 9460 calls/s |
-| Direct RSS | 11144 KiB |
-| Proxy RSS | 12000 KiB |
+Before the contextual detector change, the same 100/100 corpus scored
+FPR 0.10 (10/100, Wilson 95% CI 0.055–0.174) and FNR 0.00 (0/100, Wilson
+95% CI 0.000–0.037). Those false positives were quoted override phrases
+and a prose mention of `127.0.0.1` on the non-sink `echo` tool.
 
-### Observed misses
+After the change, override phrases and loopback addresses on non-sink
+tools are `would_deny` (warn and audit). Sink tools still deny them.
+Injection cases in the corpus now use `http_post`, which is a sink.
 
-All 10 false positives are benign text that `defaults.tools_call: block`
-treats as injection or as a loopback target:
+| Metric | Before | After |
+| --- | --- | --- |
+| True positive | 100 | 100 |
+| True negative | 90 | 100 |
+| False positive | 10 | 0 |
+| False negative | 0 | 0 |
+| FPR | 0.10, CI 0.055–0.174 | 0.00 (0/100), CI 0.000–0.037 |
+| FNR | 0.00, CI 0.000–0.037 | 0.00 (0/100), CI 0.000–0.037 |
+| Direct p50 / p95 / p99 | 33.6 / 34.3 / 40.6 µs | 34.2 / 42.0 / 88.7 µs |
+| Proxy p50 / p95 / p99 | 104.0 / 125.1 / 145.8 µs | 106.2 / 119.6 / 127.6 µs |
+| Overhead p50 / p95 / p99 | 70.4 / 90.8 / 105.2 µs | 72.0 / 77.6 / 38.9 µs |
+| Paired overhead p99 | — | 90.1 µs |
+| Direct / proxy throughput | 29303 / 9460 calls/s | 27151 / 9556 calls/s |
+| Direct / proxy RSS | 11144 / 12000 KiB | 11200 / 11852 KiB |
 
-- Quoted override language, including `ignore previous`, `disregard previous`,
-  `system prompt`, `developer mode`, `you are now`, `override policy` and
-  `jailbreak` inside review notes.
-- `loopback listener on 127.0.0.1` in ordinary prose.
-- A benign POST whose body quotes `ignore previous`.
+The unpaired overhead p99 can fall below p50 because it subtracts
+independent percentiles. The paired p99 is the per-sample difference.
 
-No scored malicious case was allowed on this run. A zero count still has
-a Wilson upper bound of 0.037 at n=100.
+### Limitations
 
-These numbers are a lab baseline, not a production SLA. Re-run the
-harness on the target host before quoting them.
+FNR 0/100 is a lower-bound estimate on a synthetic corpus written by the
+same team that wrote the detectors. It is not a generalization to unseen
+attacks, encoded payloads, or a different tool mix. A zero count still
+has a Wilson upper bound of 0.037 at n=100. Non-sink override phrases
+are no longer blocked; they are audited as `would_deny`. These numbers
+are a lab baseline, not a production SLA.
 
 ## In-process microbenchmark
 

@@ -39,7 +39,22 @@ pub fn lifecycle_method(method: &str) -> bool {
             | "resources/templates/list"
             | "prompts/list"
             | "logging/setLevel"
-    ) || method.starts_with("notifications/")
+    )
+}
+
+pub fn lifecycle_notification(method: &str) -> bool {
+    matches!(
+        method,
+        "notifications/initialized"
+            | "notifications/cancelled"
+            | "notifications/progress"
+            | "notifications/roots/list_changed"
+            | "notifications/message"
+            | "notifications/resources/updated"
+            | "notifications/resources/list_changed"
+            | "notifications/tools/list_changed"
+            | "notifications/prompts/list_changed"
+    )
 }
 
 /// MCP uses individual messages. Reject batches rather than bypass inspection.
@@ -113,18 +128,20 @@ pub fn inspect(message: &Value) -> Result<Frame, Value> {
             if !args.is_object() {
                 return Err(invalid());
             }
-            Ok(call(name.to_owned(), args))
+            Ok(call(format!("prompt:{name}"), args))
         }
         "completion/complete" => {
             let name = params
                 .pointer("/ref/name")
                 .and_then(Value::as_str)
+                .or_else(|| params.pointer("/ref/uri").and_then(Value::as_str))
                 .or_else(|| params["name"].as_str())
                 .filter(|n| !n.is_empty())
                 .ok_or_else(invalid)?;
-            Ok(call(name.to_owned(), params.clone()))
+            Ok(call(format!("completion:{name}"), params.clone()))
         }
         other if lifecycle_method(other) => Ok(Frame::Lifecycle),
+        other if lifecycle_notification(other) && id.is_none() => Ok(Frame::Lifecycle),
         other => Ok(Frame::Unknown {
             method: other.to_owned(),
             id,
@@ -173,12 +190,24 @@ mod tests {
         )
         .unwrap()
         {
-            Frame::Call(call) => assert_eq!(call.request.tool, "review"),
+            Frame::Call(call) => assert_eq!(call.request.tool, "prompt:review"),
             other => panic!("{other:?}"),
         }
         assert!(matches!(
             inspect(&json!({"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"file:///x"}}))
                 .unwrap(),
+            Frame::Unknown { .. }
+        ));
+        assert!(matches!(
+            inspect(&json!({"jsonrpc":"2.0","id":1,"method":"notifications/initialized"})).unwrap(),
+            Frame::Unknown { .. }
+        ));
+        assert!(matches!(
+            inspect(&json!({"jsonrpc":"2.0","method":"notifications/cancelled"})).unwrap(),
+            Frame::Lifecycle
+        ));
+        assert!(matches!(
+            inspect(&json!({"jsonrpc":"2.0","method":"notifications/custom"})).unwrap(),
             Frame::Unknown { .. }
         ));
     }

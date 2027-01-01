@@ -51,6 +51,18 @@ pub fn parse_integrity(raw: Option<&str>) -> Integrity {
     }
 }
 
+/// Tools that can send data out, run a shell, or write state.
+/// Override-phrase and loopback detectors deny on these tools and only warn elsewhere.
+pub fn sink_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    infer_from_tool(name).1
+        || [
+            "shell", "exec", "bash", "write", "delete", "unlink", "rename", "chmod",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 pub fn infer_from_tool(name: &str) -> (Label, bool) {
     let lower = name.to_ascii_lowercase();
     let sink = [

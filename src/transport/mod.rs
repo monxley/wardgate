@@ -48,7 +48,7 @@ pub trait GatewayPipeline: Send + Sync {
     ) {
     }
     fn tools_changed(&self, _session: Option<&str>, _client_id: Option<&str>) {}
-    fn method_allowed(&self, method: &str) -> bool {
+    fn method_allowed(&self, method: &str, _client_id: Option<&str>) -> bool {
         jsonrpc::lifecycle_method(method)
     }
     fn deny_method(
@@ -286,11 +286,35 @@ impl GatewayPipeline for Gateway {
     fn tools_changed(&self, session: Option<&str>, client_id: Option<&str>) {
         self.sessions.clear_pin(session, client_id);
     }
-    fn method_allowed(&self, method: &str) -> bool {
-        jsonrpc::lifecycle_method(method)
-            || self
+    fn method_allowed(&self, method: &str, client_id: Option<&str>) -> bool {
+        if jsonrpc::lifecycle_method(method) {
+            return true;
+        }
+        let client = client_id.unwrap_or("");
+        if !client.is_empty()
+            && self
+                .failed_clients
+                .lock()
+                .map(|failed| failed.contains(client))
+                .unwrap_or(true)
+        {
+            return false;
+        }
+        match self.engine_for(client_id) {
+            PolicyEngineRef::Client => {
+                let Ok(map) = self.client_policies.lock() else {
+                    return false;
+                };
+                let Some(engine) = Self::client_engine(&map, client) else {
+                    return false;
+                };
+                engine.with_defaults(|d| d.methods_allow.iter().any(|allowed| allowed == method))
+            }
+            PolicyEngineRef::Default => self
                 .policy
-                .with_defaults(|d| d.methods_allow.iter().any(|allowed| allowed == method))
+                .with_defaults(|d| d.methods_allow.iter().any(|allowed| allowed == method)),
+            PolicyEngineRef::_Marker(_) => false,
+        }
     }
     fn deny_method(
         &self,
@@ -350,6 +374,23 @@ impl GatewayPipeline for Gateway {
         {
             return self.deny_client_policy(call, start);
         }
+        if !self
+            .sessions
+            .allow_session(call.session.as_deref(), call.client_id.as_deref())
+        {
+            let _ = self.record(Event {
+                session,
+                direction: "request",
+                tool: &request.tool,
+                args: &request.arguments,
+                decision: "deny",
+                rule: "session_tombstone",
+                redacted: 0,
+                latency_us: start.elapsed().as_micros() as u64,
+                client_id: client,
+            });
+            return false;
+        }
         let scan = |engine: &PolicyEngine| {
             engine.with_secrets(|secrets| {
                 let hits = scanner::pre_call_with(&request.arguments, &request.tool, secrets);
@@ -391,6 +432,28 @@ impl GatewayPipeline for Gateway {
             self.sessions
                 .push_request(call.session.as_deref(), call.client_id.as_deref(), &joined);
         }
+        let sink = crate::ifc::sink_tool(&request.tool);
+        if !sink {
+            for hit in hits.iter().filter(|hit| hit.kind == "SSRF") {
+                tracing::warn!(rule = "ssrf_would_deny", kind = %hit.kind, "non-sink loopback finding");
+                let _ = self.record(Event {
+                    session,
+                    direction: "request",
+                    tool: &request.tool,
+                    args: &request.arguments,
+                    decision: "would_deny",
+                    rule: "ssrf_would_deny",
+                    redacted: 0,
+                    latency_us: start.elapsed().as_micros() as u64,
+                    client_id: client,
+                });
+            }
+        }
+        let hits: Vec<_> = if sink {
+            hits
+        } else {
+            hits.into_iter().filter(|hit| hit.kind != "SSRF").collect()
+        };
         let hit = tool_hits.first().or(hits.first());
         let (mut action, mut rule) = if cross_call {
             (Action::Deny, "cross_call_secret".into())
@@ -831,11 +894,17 @@ impl GatewayPipeline for Gateway {
                 inspect::inspect_tool_result_with(&data, tools_call, &unicode)?;
             if !findings.is_empty() {
                 let rule = findings[0].rule;
-                let block = inspect::findings_block(&findings);
+                let sink = tool_name.is_empty() || crate::ifc::sink_tool(tool_name);
+                let override_only = findings
+                    .iter()
+                    .all(|finding| finding.rule == "tools_call_override");
+                let block = inspect::findings_block(&findings) && (sink || !override_only);
                 let decision = if block && !observe {
                     "deny"
                 } else if observe {
                     "observe_deny"
+                } else if !sink && override_only {
+                    "would_deny"
                 } else {
                     "warn"
                 };
@@ -950,7 +1019,7 @@ pub async fn process_as(
             Disposition::Forward(message.to_string().into_bytes())
         }
         Ok(jsonrpc::Frame::Unknown { method, id }) => {
-            if pipeline.method_allowed(&method) {
+            if pipeline.method_allowed(&method, client_id) {
                 remember_passthrough(pipeline, &message, session, client_id);
                 Disposition::Forward(message.to_string().into_bytes())
             } else {

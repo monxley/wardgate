@@ -2,7 +2,7 @@ use crate::ifc::Label;
 use crate::scanner::{self, SecretConfig};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -40,6 +40,11 @@ struct Window {
 
 type Scope = (String, String);
 
+struct Live {
+    touched: Instant,
+    gen: u64,
+}
+
 #[derive(Default)]
 struct SessionMaps {
     taint: HashMap<Scope, Vec<String>>,
@@ -47,8 +52,14 @@ struct SessionMaps {
     labels: HashMap<Scope, Label>,
     values: HashMap<Scope, VecDeque<[u8; 32]>>,
     pins: HashMap<Scope, PinnedTools>,
-    seen: HashMap<Scope, Instant>,
-    overflow: HashSet<Scope>,
+    seen: HashMap<Scope, Live>,
+    /// Permanently Secret/Untrusted until the client sends session DELETE.
+    /// Overflow and expiry both land here. The set is capped; when it is full,
+    /// an unknown key is denied without storing another entry.
+    tombstones: HashMap<Scope, Instant>,
+    clients: HashMap<String, usize>,
+    expiry: VecDeque<(Instant, u64, Scope)>,
+    gen: u64,
 }
 
 pub struct Sessions {
@@ -58,6 +69,9 @@ pub struct Sessions {
     ttl: Duration,
     max_sessions: usize,
     max_per_client: usize,
+    max_tombstones: usize,
+    clock_start: Instant,
+    clock_offset: Mutex<Duration>,
 }
 
 impl Default for Sessions {
@@ -69,6 +83,9 @@ impl Default for Sessions {
             ttl: SESSION_TTL,
             max_sessions: MAX_SESSIONS,
             max_per_client: MAX_SESSIONS_PER_CLIENT,
+            max_tombstones: MAX_SESSIONS,
+            clock_start: Instant::now(),
+            clock_offset: Mutex::new(Duration::ZERO),
         }
     }
 }
@@ -124,7 +141,39 @@ impl Sessions {
             ttl,
             max_sessions,
             max_per_client,
+            max_tombstones: max_sessions,
+            clock_start: Instant::now(),
+            clock_offset: Mutex::new(Duration::ZERO),
         }
+    }
+
+    #[cfg(test)]
+    pub fn advance(&self, by: Duration) {
+        if let Ok(mut offset) = self.clock_offset.lock() {
+            *offset += by;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn tombstone_len(&self) -> usize {
+        self.maps
+            .lock()
+            .map(|maps| maps.tombstones.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn live_len(&self) -> usize {
+        self.maps.lock().map(|maps| maps.seen.len()).unwrap_or(0)
+    }
+
+    fn now(&self) -> Instant {
+        let offset = self
+            .clock_offset
+            .lock()
+            .map(|offset| *offset)
+            .unwrap_or(Duration::ZERO);
+        self.clock_start + offset
     }
 
     fn secret_untrusted() -> Label {
@@ -135,48 +184,97 @@ impl Sessions {
     }
 
     fn expire_maps(&self, maps: &mut SessionMaps) {
-        let now = Instant::now();
+        let now = self.now();
         let ttl = self.ttl;
-        let stale: Vec<Scope> = maps
-            .seen
-            .iter()
-            .filter(|(_, seen)| now.duration_since(**seen) >= ttl)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in stale {
-            maps.taint.remove(&key);
-            maps.windows.remove(&key);
-            maps.labels.remove(&key);
-            maps.values.remove(&key);
-            maps.pins.remove(&key);
-            maps.seen.remove(&key);
-            maps.overflow.remove(&key);
+        while let Some((deadline, gen, key)) = maps.expiry.front().cloned() {
+            if deadline > now {
+                break;
+            }
+            maps.expiry.pop_front();
+            let Some(live) = maps.seen.get(&key) else {
+                continue;
+            };
+            if live.gen != gen || now.duration_since(live.touched) < ttl {
+                continue;
+            }
+            Self::drop_live(maps, &key);
+            Self::tombstone(maps, key, now, self.max_tombstones);
+        }
+        if maps.expiry.len() > maps.seen.len().saturating_mul(2).saturating_add(16) {
+            maps.expiry = maps
+                .seen
+                .iter()
+                .map(|(key, live)| (live.touched + ttl, live.gen, key.clone()))
+                .collect();
         }
     }
 
-    fn client_sessions(maps: &SessionMaps, client: &str) -> usize {
-        maps.seen.keys().filter(|(c, _)| c == client).count()
+    fn drop_live(maps: &mut SessionMaps, key: &Scope) {
+        if maps.seen.remove(key).is_some() {
+            if let Some(count) = maps.clients.get_mut(&key.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    maps.clients.remove(&key.0);
+                }
+            }
+        }
+        maps.taint.remove(key);
+        maps.windows.remove(key);
+        maps.labels.remove(key);
+        maps.values.remove(key);
+        maps.pins.remove(key);
     }
 
+    fn tombstone(maps: &mut SessionMaps, key: Scope, now: Instant, cap: usize) {
+        if maps.tombstones.contains_key(&key) || maps.tombstones.len() >= cap {
+            return;
+        }
+        maps.tombstones.insert(key, now);
+    }
+
+    fn refresh(maps: &mut SessionMaps, key: &Scope, now: Instant, ttl: Duration) {
+        maps.gen = maps.gen.saturating_add(1);
+        let gen = maps.gen;
+        if let Some(live) = maps.seen.get_mut(key) {
+            live.touched = now;
+            live.gen = gen;
+        }
+        maps.expiry.push_back((now + ttl, gen, key.clone()));
+    }
+
+    /// Admit a live session, or refuse it. A tombstoned or overflowed key is
+    /// never admitted again. Capacity misses tombstone the key when the
+    /// tombstone cap has room; otherwise the call is denied with no new state.
     fn admit(&self, maps: &mut SessionMaps, key: &Scope) -> bool {
         self.expire_maps(maps);
-        if maps.seen.contains_key(key) {
-            maps.seen.insert(key.clone(), Instant::now());
-            maps.overflow.remove(key);
-            return true;
-        }
-        if maps.seen.len() >= self.max_sessions
-            || Self::client_sessions(maps, &key.0) >= self.max_per_client
-        {
-            maps.overflow.insert(key.clone());
+        if maps.tombstones.contains_key(key) {
             return false;
         }
-        maps.seen.insert(key.clone(), Instant::now());
+        let now = self.now();
+        if maps.seen.contains_key(key) {
+            Self::refresh(maps, key, now, self.ttl);
+            return true;
+        }
+        let client_count = maps.clients.get(&key.0).copied().unwrap_or(0);
+        if maps.seen.len() >= self.max_sessions || client_count >= self.max_per_client {
+            Self::tombstone(maps, key.clone(), now, self.max_tombstones);
+            return false;
+        }
+        maps.gen = maps.gen.saturating_add(1);
+        let gen = maps.gen;
+        maps.seen.insert(key.clone(), Live { touched: now, gen });
+        *maps.clients.entry(key.0.clone()).or_insert(0) += 1;
+        maps.expiry.push_back((now + self.ttl, gen, key.clone()));
         true
     }
 
-    fn overflowed(maps: &SessionMaps, key: &Scope) -> bool {
-        maps.overflow.contains(key) && !maps.seen.contains_key(key)
+    /// True when this session may proceed. False means deny the call.
+    pub fn allow_session(&self, session: Option<&str>, client_id: Option<&str>) -> bool {
+        let key = scope_key(client_id, session);
+        match self.maps.lock() {
+            Ok(mut maps) => self.admit(&mut maps, &key),
+            Err(_) => false,
+        }
     }
 
     pub fn remember(&self, session: Option<&str>, client_id: Option<&str>, id: &Value, tool: &str) {
@@ -255,8 +353,15 @@ impl Sessions {
             maps.labels.remove(&key);
             maps.values.remove(&key);
             maps.pins.remove(&key);
-            maps.seen.remove(&key);
-            maps.overflow.remove(&key);
+            if maps.seen.remove(&key).is_some() {
+                if let Some(count) = maps.clients.get_mut(&key.0) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        maps.clients.remove(&key.0);
+                    }
+                }
+            }
+            maps.tombstones.remove(&key);
         }
     }
 
@@ -277,8 +382,11 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if Self::overflowed(&maps, &key) {
+                if maps.tombstones.contains_key(&key) {
                     return Self::secret_untrusted();
+                }
+                if maps.seen.contains_key(&key) {
+                    Self::refresh(&mut maps, &key, self.now(), self.ttl);
                 }
                 maps.labels.get(&key).copied().unwrap_or_default()
             }
@@ -319,7 +427,7 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if Self::overflowed(&maps, &key) {
+                if maps.tombstones.contains_key(&key) {
                     return true;
                 }
                 maps.values
@@ -344,6 +452,9 @@ impl Sessions {
         let key = scope_key(client_id, session);
         self.maps.lock().ok().and_then(|mut maps| {
             self.expire_maps(&mut maps);
+            if maps.tombstones.contains_key(&key) {
+                return None;
+            }
             maps.pins.get(&key).cloned()
         })
     }
@@ -377,7 +488,7 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if Self::overflowed(&maps, &key) {
+                if maps.tombstones.contains_key(&key) {
                     return true;
                 }
                 maps.taint
@@ -661,13 +772,65 @@ mod tests {
         let sessions = Sessions::for_test(Duration::from_millis(30), 8, 1);
         sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
         sessions.mark_taint(Some("old"), Some("alpha"), "alpha-rule");
-        sessions.mark_taint(Some("new"), Some("alpha"), "alpha-rule");
-        assert!(sessions.tainted(Some("new"), Some("alpha"), "alpha-rule"));
-        std::thread::sleep(Duration::from_millis(40));
+        assert!(!sessions.allow_session(Some("new"), Some("alpha")));
+        sessions.advance(Duration::from_millis(40));
         sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
-        sessions.mark_taint(Some("fresh"), Some("alpha"), "alpha-rule");
-        assert!(sessions.tainted(Some("fresh"), Some("alpha"), "alpha-rule"));
+        assert!(sessions.allow_session(Some("fresh"), Some("alpha")));
         assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
+        assert!(!sessions.allow_session(Some("old"), Some("alpha")));
+        assert!(sessions.tainted(Some("old"), Some("alpha"), "alpha-rule"));
+    }
+
+    #[test]
+    fn overflow_then_free_capacity_still_denies_egress() {
+        let sessions = Sessions::for_test(Duration::from_secs(60), 8, 1);
+        assert!(sessions.allow_session(Some("live"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("overflowed"), Some("alpha")));
+        sessions.close(Some("live"), Some("alpha"));
+        assert!(!sessions.allow_session(Some("overflowed"), Some("alpha")));
+        assert!(sessions.tainted(Some("overflowed"), Some("alpha"), "no-exfil-after-dotenv"));
+        assert_eq!(
+            sessions
+                .label(Some("overflowed"), Some("alpha"))
+                .confidentiality,
+            crate::ifc::Confidentiality::Secret
+        );
+    }
+
+    #[test]
+    fn ttl_expiry_keeps_taint_until_delete() {
+        let sessions = Sessions::for_test(Duration::from_secs(30), 8, 4);
+        sessions.mark_taint(Some("secret"), Some("alpha"), "no-exfil-after-dotenv");
+        sessions.advance(Duration::from_secs(31));
+        assert!(!sessions.allow_session(Some("secret"), Some("alpha")));
+        assert!(sessions.tainted(Some("secret"), Some("alpha"), "no-exfil-after-dotenv"));
+        sessions.close(Some("secret"), Some("alpha"));
+        assert_eq!(sessions.tombstone_len(), 0);
+        assert!(sessions.allow_session(Some("secret"), Some("alpha")));
+        assert!(!sessions.tainted(Some("secret"), Some("alpha"), "no-exfil-after-dotenv"));
+    }
+
+    #[test]
+    fn million_unique_ids_stay_within_the_tombstone_cap() {
+        let sessions = Sessions::for_test(Duration::from_secs(60), 4, 2);
+        for i in 0..1_000_000 {
+            let id = format!("id{i}");
+            let _ = sessions.allow_session(Some(&id), Some("alpha"));
+        }
+        assert!(sessions.live_len() <= 4);
+        assert!(sessions.tombstone_len() <= 4);
+    }
+
+    #[test]
+    fn session_delete_clears_the_tombstone() {
+        let sessions = Sessions::for_test(Duration::from_secs(60), 4, 1);
+        assert!(sessions.allow_session(Some("one"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("two"), Some("alpha")));
+        assert_eq!(sessions.tombstone_len(), 1);
+        sessions.close(Some("two"), Some("alpha"));
+        assert_eq!(sessions.tombstone_len(), 0);
+        sessions.close(Some("one"), Some("alpha"));
+        assert!(sessions.allow_session(Some("two"), Some("alpha")));
     }
 
     #[test]
