@@ -119,13 +119,24 @@ impl Gateway {
     }
     fn engine_for(&self, client: Option<&str>) -> PolicyEngineRef<'_> {
         if let Some(id) = client.filter(|c| !c.is_empty()) {
-            if let Ok(map) = self.client_policies.lock() {
-                if map.contains_key(id) {
-                    return PolicyEngineRef::Client;
-                }
+            match self.client_policies.lock() {
+                Ok(map) if map.contains_key(id) => return PolicyEngineRef::Client,
+                Ok(_) => {}
+                // A poisoned map must not fall back to the wider default policy.
+                Err(_) => return PolicyEngineRef::Client,
             }
         }
         PolicyEngineRef::Default
+    }
+    fn deny_all_client_policy() -> PolicyEngine {
+        PolicyEngine::from_yaml("version: 1\ndefaults: {action: deny}\ntools: []")
+            .expect("deny-all client policy compiles")
+    }
+    fn client_engine<'a>(
+        map: &'a std::collections::HashMap<String, PolicyEngine>,
+        client: &str,
+    ) -> Option<&'a PolicyEngine> {
+        map.get(client)
     }
     fn record(&self, event: Event<'_>) -> bool {
         self.bind_audit_policy();
@@ -243,7 +254,13 @@ impl GatewayPipeline for Gateway {
             self.policy.ensure_client(&auth.client_id, auth.max_calls);
             if let Some(path) = &auth.policy {
                 if let Err(e) = self.attach_client_policy(&auth.client_id, path) {
-                    tracing::error!("client policy load failed: {e:#}");
+                    tracing::error!(
+                        "client policy load failed for {}; denying this client: {e:#}",
+                        auth.client_id
+                    );
+                    if let Ok(mut map) = self.client_policies.lock() {
+                        map.insert(auth.client_id.clone(), Self::deny_all_client_policy());
+                    }
                 }
             }
         }
@@ -261,12 +278,15 @@ impl GatewayPipeline for Gateway {
             })
         };
         let (hits, tool_hits) = match self.engine_for(call.client_id.as_deref()) {
-            PolicyEngineRef::Client => self
-                .client_policies
-                .lock()
-                .ok()
-                .and_then(|m| m.get(client).map(scan))
-                .unwrap_or_else(|| scan(&self.policy)),
+            PolicyEngineRef::Client => {
+                let Ok(map) = self.client_policies.lock() else {
+                    return false;
+                };
+                let Some(engine) = Self::client_engine(&map, client) else {
+                    return false;
+                };
+                scan(engine)
+            }
             _ => scan(&self.policy),
         };
         let cross_call_scan = self.policy.with_defaults(|d| d.cross_call_scan);
@@ -295,28 +315,20 @@ impl GatewayPipeline for Gateway {
             (Action::Deny, h.kind.to_string())
         } else {
             match self.engine_for(call.client_id.as_deref()) {
-                PolicyEngineRef::Client => self
-                    .client_policies
-                    .lock()
-                    .ok()
-                    .and_then(|m| {
-                        m.get(client).map(|e| {
-                            e.decide_as(
-                                call.session.as_deref(),
-                                call.client_id.as_deref(),
-                                &request.tool,
-                                &request.arguments,
-                            )
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        self.policy.decide_as(
-                            call.session.as_deref(),
-                            call.client_id.as_deref(),
-                            &request.tool,
-                            &request.arguments,
-                        )
-                    }),
+                PolicyEngineRef::Client => {
+                    let Ok(map) = self.client_policies.lock() else {
+                        return false;
+                    };
+                    let Some(engine) = Self::client_engine(&map, client) else {
+                        return false;
+                    };
+                    engine.decide_as(
+                        call.session.as_deref(),
+                        call.client_id.as_deref(),
+                        &request.tool,
+                        &request.arguments,
+                    )
+                }
                 _ => self.policy.decide_as(
                     call.session.as_deref(),
                     call.client_id.as_deref(),

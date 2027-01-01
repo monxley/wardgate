@@ -3,7 +3,10 @@ use crate::scanner::{self, SecretConfig};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -44,6 +47,7 @@ pub struct Sessions {
     labels: Mutex<HashMap<String, Label>>,
     values: Mutex<HashMap<String, VecDeque<[u8; 32]>>>,
     pins: Mutex<HashMap<String, PinnedTools>>,
+    taint_overflow: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -145,19 +149,30 @@ impl Sessions {
         let key = session_key(session).to_owned();
         if let Ok(mut labels) = self.labels.lock() {
             if labels.len() >= MAX_SESSIONS && !labels.contains_key(&key) {
+                self.taint_overflow.store(true, Ordering::Relaxed);
                 return;
             }
             let current = labels.entry(key).or_default();
             *current = current.join(label);
+        } else {
+            self.taint_overflow.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn label(&self, session: Option<&str>) -> Label {
-        self.labels
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_key(session)).copied())
-            .unwrap_or_default()
+        if self.taint_overflow.load(Ordering::Relaxed) {
+            return Label {
+                confidentiality: crate::ifc::Confidentiality::Secret,
+                integrity: crate::ifc::Integrity::Untrusted,
+            };
+        }
+        match self.labels.lock() {
+            Ok(m) => m.get(session_key(session)).copied().unwrap_or_default(),
+            Err(_) => Label {
+                confidentiality: crate::ifc::Confidentiality::Secret,
+                integrity: crate::ifc::Integrity::Untrusted,
+            },
+        }
     }
 
     pub fn remember_value(&self, session: Option<&str>, text: &str) {
@@ -219,24 +234,29 @@ impl Sessions {
         let key = session_key(session).to_owned();
         if let Ok(mut taint) = self.taint.lock() {
             if taint.len() >= MAX_SESSIONS && !taint.contains_key(&key) {
+                self.taint_overflow.store(true, Ordering::Relaxed);
                 return;
             }
             let labels = taint.entry(key).or_default();
             if !labels.iter().any(|l| l == rule) {
                 labels.push(rule.to_owned());
             }
+        } else {
+            self.taint_overflow.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn tainted(&self, session: Option<&str>, rule: &str) -> bool {
-        self.taint
-            .lock()
-            .ok()
-            .and_then(|t| {
-                t.get(session_key(session))
-                    .map(|labels| labels.iter().any(|l| l == rule))
-            })
-            .unwrap_or(false)
+        if self.taint_overflow.load(Ordering::Relaxed) {
+            return true;
+        }
+        match self.taint.lock() {
+            Ok(t) => t
+                .get(session_key(session))
+                .map(|labels| labels.iter().any(|l| l == rule))
+                .unwrap_or(false),
+            Err(_) => true,
+        }
     }
 
     pub fn request_window(&self, session: Option<&str>) -> String {

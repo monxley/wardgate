@@ -768,7 +768,15 @@ async fn main() -> Result<()> {
                     .metrics
                     .degraded_sandbox
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!("degraded sandbox opted in with --allow-degraded-sandbox");
+                wardgate::sandbox::warn_degraded("opted in with --allow-degraded-sandbox");
+            } else if observe && !gateway.require_sandbox {
+                gateway
+                    .metrics
+                    .degraded_sandbox
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                wardgate::sandbox::warn_degraded(
+                    "observe mode continues without requiring Landlock/seccomp/netns",
+                );
             }
             let gateway = Arc::new(gateway);
             #[cfg(unix)]

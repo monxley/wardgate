@@ -506,6 +506,21 @@ impl Policy {
                     "path matcher {p:?} must not contain '..'"
                 );
             }
+            if let Some(label) = &r.confidentiality {
+                ensure!(
+                    matches!(
+                        label.to_ascii_lowercase().as_str(),
+                        "public" | "internal" | "secret"
+                    ),
+                    "unknown confidentiality label {label:?}; use public, internal or secret"
+                );
+            }
+            if let Some(label) = &r.integrity {
+                ensure!(
+                    matches!(label.to_ascii_lowercase().as_str(), "trusted" | "untrusted"),
+                    "unknown integrity label {label:?}; use trusted or untrusted"
+                );
+            }
         }
         Ok(())
     }

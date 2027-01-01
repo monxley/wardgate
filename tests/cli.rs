@@ -755,6 +755,80 @@ fn wrap_isolates_network_namespace_without_grants() {
 }
 
 #[test]
+fn witness_server_refuses_non_loopback_listen() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "witness-server",
+            "--listen",
+            "0.0.0.0:0",
+            "--pubkey",
+            dir.path().join("missing.pub").to_str().unwrap(),
+            "--signing-key",
+            dir.path().join("missing.key").to_str().unwrap(),
+            "--state",
+            dir.path().join("state").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("non-loopback") || stderr.contains("witness-server requires"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn wrap_strips_world_writable_path_from_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let writable = dir.path().join("ww");
+    fs::create_dir(&writable).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let policy = dir.path().join("policy");
+    fs::write(&policy, "version: 1\ntools: []").unwrap();
+    let path = format!(
+        "{}:{}",
+        writable.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/sh", "-c", "printf %s \"$PATH\""])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let child_path = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !child_path
+            .split(':')
+            .any(|entry| entry == writable.to_str().unwrap()),
+        "{child_path}"
+    );
+}
+
+#[test]
+fn degraded_sandbox_opt_in_prints_loud_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy");
+    fs::write(&policy, "version: 1\ntools: []").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args(["wrap", "--allow-degraded-sandbox", "--policy"])
+        .arg(&policy)
+        .args(["--", "/bin/true"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("WARNING: sandbox degraded"), "{stderr}");
+}
+
+#[test]
 fn skill_lock_cli_refuses_missing_manifest() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

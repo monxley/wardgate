@@ -1,8 +1,10 @@
 use serde_json::json;
+use std::fs;
 use wardgate::{
     approval::AutoDenyGate,
+    identity::AuthMatch,
     policy::PolicyEngine,
-    transport::{process, Disposition, Gateway, GatewayPipeline},
+    transport::{process, process_as, Disposition, Gateway, GatewayPipeline},
 };
 
 fn gate(yaml: &str) -> Gateway {
@@ -79,6 +81,63 @@ async fn ifc_secret_untrusted_sink_requires_approval() {
         process(&gate, untrusted.to_string().as_bytes()).await,
         Disposition::Reply(v) if v["error"]["code"] == -32001
     ));
+}
+
+#[tokio::test]
+async fn missing_client_policy_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-client-policy.yaml");
+    let gate = gate("version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]");
+    gate.bind_client(&AuthMatch {
+        client_id: "alpha".into(),
+        max_calls: None,
+        policy: Some(missing),
+    });
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
+    assert!(matches!(
+        process_as(
+            &gate,
+            call.to_string().as_bytes(),
+            None,
+            Some("alpha")
+        )
+        .await,
+        Disposition::Reply(v) if v["error"]["code"] == -32001
+    ));
+}
+
+#[tokio::test]
+async fn invalid_client_policy_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bad = tmp.path().join("bad.yaml");
+    fs::write(&bad, "version: 1\ntools: [{name: echo, action: explode}]").unwrap();
+    let gate = gate("version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]");
+    gate.bind_client(&AuthMatch {
+        client_id: "beta".into(),
+        max_calls: None,
+        policy: Some(bad),
+    });
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
+    assert!(matches!(
+        process_as(&gate, call.to_string().as_bytes(), None, Some("beta")).await,
+        Disposition::Reply(v) if v["error"]["code"] == -32001
+    ));
+}
+
+#[test]
+fn unknown_ifc_labels_are_rejected() {
+    assert!(PolicyEngine::from_yaml(
+        "version: 1\ntools: [{name: echo, action: allow, confidentiality: secrete}]"
+    )
+    .is_err());
+    assert!(PolicyEngine::from_yaml(
+        "version: 1\ntools: [{name: echo, action: allow, integrity: untrustworthy}]"
+    )
+    .is_err());
+    assert!(PolicyEngine::from_yaml(
+        "version: 1\ntools: [{name: echo, action: allow, confidentiality: secret, integrity: untrusted}]"
+    )
+    .is_ok());
 }
 
 #[test]

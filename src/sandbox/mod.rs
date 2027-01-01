@@ -67,6 +67,21 @@ fn allowed_env_name(name: &str, passthrough: &[String]) -> bool {
         || passthrough.iter().any(|allowed| allowed == name)
 }
 
+pub fn warn_degraded(reason: &str) {
+    eprintln!(
+        "WARNING: sandbox degraded: {reason}. Child isolation is incomplete. Do not treat this wrap as enforce-mode Linux isolation."
+    );
+    tracing::warn!("sandbox degraded: {reason}");
+}
+
+pub fn sanitized_child_path() -> Option<std::ffi::OsString> {
+    let path = std::env::var_os("PATH")?;
+    let kept: Vec<_> = std::env::split_paths(&path)
+        .filter(|entry| !entry.as_os_str().is_empty() && !path_is_world_writable(entry))
+        .collect();
+    std::env::join_paths(kept).ok()
+}
+
 pub fn path_is_world_writable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -93,7 +108,7 @@ pub fn reject_world_writable_path_env() -> anyhow::Result<()> {
         if path_is_world_writable(&entry) {
             tracing::warn!(
                 path = %entry.display(),
-                "ignoring world-writable PATH entry"
+                "stripping world-writable PATH entry from the child environment"
             );
         }
     }
@@ -206,19 +221,22 @@ pub fn configure_with_network(
         std::env::vars_os()
             .filter(|(k, _)| allowed_env_name(&k.to_string_lossy(), &config.env_passthrough)),
     );
+    if let Some(path) = sanitized_child_path() {
+        cmd.env("PATH", path);
+    }
     let isolate = isolate_network(config, network_granted);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = config;
         anyhow::ensure!(!required, "sandbox requires Linux");
-        tracing::warn!("sandbox unavailable: Linux Landlock/seccomp is not supported on this host");
+        warn_degraded("Linux Landlock/seccomp is not supported on this host");
         if isolate {
             anyhow::ensure!(
                 !required,
                 "network namespace isolation requires Linux unprivileged CLONE_NEWNET"
             );
-            tracing::warn!(
-                "network namespace isolation unavailable on this host; child keeps host networking"
+            warn_degraded(
+                "network namespace isolation unavailable on this host; child keeps host networking",
             );
         }
     }
@@ -229,7 +247,7 @@ pub fn configure_with_network(
             if required {
                 return Err(error);
             }
-            tracing::warn!("sandbox degraded: {error:#}");
+            warn_degraded(&format!("{error:#}"));
             Ok(())
         };
         let rules = match landlock::prepare(config) {
@@ -281,8 +299,8 @@ pub fn configure_with_network(
                 tracing::info!("sandbox active (landlock abi={abi}, seccomp=on)");
             }
             (landlock, seccomp, abi, isolate, netns) => {
-                tracing::warn!(
-                    "sandbox degraded (landlock={}, seccomp={}, abi={}, netns={})",
+                warn_degraded(&format!(
+                    "landlock={}, seccomp={}, abi={}, netns={}",
                     if landlock { "on" } else { "off" },
                     if seccomp { "on" } else { "off" },
                     abi.map(|v| v.to_string())
@@ -294,7 +312,7 @@ pub fn configure_with_network(
                     } else {
                         "host"
                     }
-                );
+                ));
             }
         }
         // SAFETY: all compilation and allocation happens before fork. The child
@@ -398,5 +416,34 @@ mod tests {
         assert!(blocked_env_name("PYTHONPATH"));
         assert!(blocked_env_name("BASH_ENV"));
         assert!(blocked_env_name("LD_LIBRARY_PATH"));
+    }
+
+    #[test]
+    fn sanitized_path_drops_world_writable_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writable = tmp.path().join("ww");
+        fs::create_dir(&writable).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        let original = std::env::var_os("PATH");
+        let joined = std::env::join_paths(
+            std::iter::once(writable.clone()).chain(std::env::split_paths(
+                original
+                    .as_deref()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("/usr/bin")),
+            )),
+        )
+        .unwrap();
+        std::env::set_var("PATH", &joined);
+        let cleaned = sanitized_child_path().unwrap();
+        if let Some(path) = original {
+            std::env::set_var("PATH", path);
+        }
+        #[cfg(unix)]
+        assert!(!std::env::split_paths(&cleaned).any(|entry| entry == writable));
+        let _ = cleaned;
     }
 }
