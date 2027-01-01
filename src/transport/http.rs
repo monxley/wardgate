@@ -381,11 +381,15 @@ where
         url.set_query(Some(&joined));
     }
     strip(&mut parts.headers);
-    let session = parts
+    let session = match parts
         .headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    {
+        Some(id) if crate::session::validate_session_id(id) => Some(id.to_owned()),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => None,
+    };
     let delete = parts.method == Method::DELETE;
     let post = parts.method == Method::POST;
     let mut outgoing = state
@@ -423,7 +427,9 @@ where
             }
         } else if post && session.is_none() {
             if let Some(id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                state.pipeline.session_opened_for(client_id, id);
+                if crate::session::validate_session_id(id) {
+                    state.pipeline.session_opened_for(client_id, id);
+                }
             }
         }
     }
@@ -452,6 +458,7 @@ where
             Body::from_stream(response.bytes_stream()),
             state.pipeline,
             session,
+            client_id.map(str::to_owned),
         )
     } else {
         let bytes = to_bytes(Body::from_stream(response.bytes_stream()), LIMIT)
@@ -460,7 +467,7 @@ where
         Body::from(
             state
                 .pipeline
-                .response_in(bytes.to_vec(), session.as_deref())
+                .response_in(bytes.to_vec(), session.as_deref(), client_id)
                 .map_err(|_| StatusCode::BAD_GATEWAY)?,
         )
     };
@@ -471,7 +478,12 @@ where
 }
 
 const LIMIT: usize = 16 * 1024 * 1024;
-fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<String>) -> Body {
+fn event_stream(
+    body: Body,
+    pipeline: Arc<dyn GatewayPipeline>,
+    session: Option<String>,
+    client_id: Option<String>,
+) -> Body {
     use std::io::Error;
     use tokio_util::{
         codec::{FramedRead, LinesCodec},
@@ -480,8 +492,8 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
     let reader = StreamReader::new(body.into_data_stream().map(|r| r.map_err(Error::other)));
     let lines = FramedRead::new(reader, LinesCodec::new_with_max_length(LIMIT));
     Body::from_stream(futures_util::stream::try_unfold(
-        (lines, pipeline, session, String::new()),
-        |(mut lines, pipeline, session, overlap)| async move {
+        (lines, pipeline, session, client_id, String::new()),
+        |(mut lines, pipeline, session, client_id, overlap)| async move {
             let mut event = String::new();
             let mut data = Vec::new();
             let mut size = 0;
@@ -510,6 +522,7 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
                     .response_overlap(
                         data.join("\n").into_bytes(),
                         session.as_deref(),
+                        client_id.as_deref(),
                         &next_overlap,
                     )
                     .map_err(Error::other)?;
@@ -526,7 +539,7 @@ fn event_stream(body: Body, pipeline: Arc<dyn GatewayPipeline>, session: Option<
             event.push('\n');
             Ok(Some((
                 Bytes::from(event),
-                (lines, pipeline, session, next_overlap),
+                (lines, pipeline, session, client_id, next_overlap),
             )))
         },
     ))
@@ -561,6 +574,7 @@ mod tests {
             metrics: Default::default(),
             policy_path: None,
             client_policies: Default::default(),
+            failed_clients: Default::default(),
             sessions: Default::default(),
             otel: None,
         };
@@ -580,7 +594,8 @@ mod tests {
         assert_eq!(stream.text().await.unwrap(), "data: hello\n\n");
         let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
         let post = |v: &Value| client.post(&url).json(v).send();
-        assert_eq!(post(&call).await.unwrap().status(), StatusCode::ACCEPTED);
+        let dropped = post(&call).await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(dropped["error"]["code"], -32001);
         call["id"] = json!("abc");
         let denied = post(&call).await.unwrap().json::<Value>().await.unwrap();
         assert_eq!(denied["id"], "abc");
@@ -590,6 +605,14 @@ mod tests {
             post(&call).await.unwrap().json::<Value>().await.unwrap(),
             call
         );
+        let bad = client
+            .post(&url)
+            .header("mcp-session-id", "bad id")
+            .json(&call)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         proxy.abort();
         server.abort();
     }
@@ -614,7 +637,10 @@ mod tests {
             )
         };
         let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
-        assert_eq!(post(&call).await.unwrap().status(), StatusCode::ACCEPTED);
+        let denied = post(&call).await.unwrap().into_body();
+        let denied: Value =
+            serde_json::from_slice(&to_bytes(denied, LIMIT).await.unwrap()).unwrap();
+        assert_eq!(denied["error"]["code"], -32001);
         call["id"] = json!("abc");
         let body = post(&call).await.unwrap().into_body();
         let reply: Value = serde_json::from_slice(&to_bytes(body, LIMIT).await.unwrap()).unwrap();
@@ -641,6 +667,7 @@ mod tests {
             metrics: Default::default(),
             policy_path: None,
             client_policies: Default::default(),
+            failed_clients: Default::default(),
             sessions: Default::default(),
             otel: None,
         };
@@ -651,7 +678,7 @@ mod tests {
         let body = Body::from_stream(futures_util::stream::iter(
             chunks.map(Ok::<_, std::io::Error>),
         ));
-        let out = to_bytes(event_stream(body, Arc::new(gate), None), LIMIT)
+        let out = to_bytes(event_stream(body, Arc::new(gate), None, None), LIMIT)
             .await
             .unwrap();
         assert_eq!(out, "data: hello\n\ndata: {\"x\":\"[REDACTED:AWS]\"}\n\n");
@@ -674,6 +701,7 @@ mod tests {
             metrics: Default::default(),
             policy_path: None,
             client_policies: Default::default(),
+            failed_clients: Default::default(),
             sessions: Default::default(),
             otel: None,
         }

@@ -22,6 +22,7 @@ fn gate(yaml: &str) -> Gateway {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     }
@@ -49,6 +50,7 @@ async fn response_redaction_correlates_tool_name() {
         .response_in(
             br#"{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"AKIAABCDEFGHIJKLMNOP"}]}}"#.to_vec(),
             Some("sess-a"),
+            None,
         )
         .unwrap();
     assert!(String::from_utf8(out).unwrap().contains("[REDACTED:AWS]"));
@@ -67,6 +69,7 @@ async fn uncorrelated_response_keeps_empty_tool() {
         .response_in(
             br#"{"jsonrpc":"2.0","id":99,"result":["AKIAABCDEFGHIJKLMNOP"]}"#.to_vec(),
             Some("sess-b"),
+            None,
         )
         .unwrap();
     drop(gateway);
@@ -90,12 +93,14 @@ async fn http_and_sse_sessions_correlate_independently() {
     gateway.remember_request(Some("sse-1"), Some("alpha"), &json!("abc"), "echo");
     let found = gateway.sessions.lookup(
         Some("http-1"),
+        Some("alpha"),
         br#"{"jsonrpc":"2.0","id":"abc","result":{}}"#,
     );
     assert_eq!(found.tool, "echo");
     assert_eq!(found.client_id, "alpha");
     let sse = gateway.sessions.lookup(
         Some("sse-1"),
+        Some("alpha"),
         br#"{"jsonrpc":"2.0","id":"abc","result":{}}"#,
     );
     assert_eq!(sse.tool, "echo");
@@ -165,6 +170,7 @@ async fn output_drift_block_replaces_response() {
         .response_in(
             br#"{"jsonrpc":"2.0","id":1,"result":{"text":"ok"}}"#.to_vec(),
             Some("s"),
+            None,
         )
         .unwrap();
     assert!(String::from_utf8(first).unwrap().contains("\"text\""));
@@ -180,6 +186,7 @@ async fn output_drift_block_replaces_response() {
         .response_in(
             br#"{"jsonrpc":"2.0","id":2,"result":{"text":"ok","extra":1}}"#.to_vec(),
             Some("s"),
+            None,
         )
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&second).unwrap();
@@ -276,6 +283,7 @@ tools:
         .response_in(
             br#"{"jsonrpc":"2.0","id":1,"result":"AKIAABCDEFGHIJKLMNOP"}"#.to_vec(),
             Some("sec"),
+            None,
         )
         .unwrap();
     let fetch = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"http_fetch","arguments":{"url":"https://example.org"}}});

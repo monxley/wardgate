@@ -65,6 +65,19 @@ def materialize_policy(src: Path) -> Path:
     return out
 
 
+def wilson(successes: int, n: int, z: float = 1.96) -> dict[str, float]:
+    if n <= 0:
+        return {"low": 0.0, "high": 0.0}
+    phat = successes / n
+    denom = 1.0 + z * z / n
+    centre = phat + z * z / (2.0 * n)
+    margin = z * ((phat * (1.0 - phat) / n) + (z * z / (4.0 * n * n))) ** 0.5
+    return {
+        "low": round(max(0.0, (centre - margin) / denom), 4),
+        "high": round(min(1.0, (centre + margin) / denom), 4),
+    }
+
+
 def percentile(samples: list[float], pct: float) -> float:
     if not samples:
         return 0.0
@@ -265,6 +278,10 @@ def run_corpus(wardgate: Path, policy: Path, corpus: list[dict[str, Any]]) -> di
         "false_negative": fn,
         "fpr": (fp / benign) if benign else 0.0,
         "fnr": (fn / malicious) if malicious else 0.0,
+        "fpr_ci95": wilson(fp, benign),
+        "fnr_ci95": wilson(fn, malicious),
+        "benign_n": benign,
+        "malicious_n": malicious,
         "cases": scored,
     }
 

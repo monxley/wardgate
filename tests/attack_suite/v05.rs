@@ -19,6 +19,7 @@ fn gate(yaml: &str) -> Gateway {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     }
@@ -144,6 +145,7 @@ tools:
             .to_string()
             .into_bytes(),
             Some("s"),
+            None,
         )
         .unwrap();
     let text = String::from_utf8(out).unwrap();

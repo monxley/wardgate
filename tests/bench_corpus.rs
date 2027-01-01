@@ -6,7 +6,7 @@ fn public_corpus_is_labelled_and_uses_fake_fixtures() {
     let corpus: Value =
         serde_json::from_str(&fs::read_to_string("benches/corpus/corpus.json").unwrap()).unwrap();
     let cases = corpus["cases"].as_array().unwrap();
-    assert!(cases.len() >= 30, "corpus is too small");
+    assert!(cases.len() >= 200, "corpus is too small");
     let mut benign = 0;
     let mut malicious = 0;
     for case in cases {
@@ -31,8 +31,8 @@ fn public_corpus_is_labelled_and_uses_fake_fixtures() {
         }
         assert!(case["request"]["method"] == "tools/call");
     }
-    assert!(benign >= 10);
-    assert!(malicious >= 15);
+    assert!(benign >= 100);
+    assert!(malicious >= 100);
 }
 
 #[test]

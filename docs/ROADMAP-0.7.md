@@ -20,22 +20,33 @@ installers and CI working.
 
 | Change | Why it waits |
 | --- | --- |
-| Allowlist MCP methods; default-deny unknown methods | Breaks clients that use `prompts/*`, `sampling/*`, `completion/*` or custom methods |
-| Default `redact_secrets_in_responses: true` | Minimal policies that omit the flag would start redacting |
+Must-haves, in review order:
+
+1. **A3.** Starter presets must require `path_allow` or deny. Existing `wardgate init` output changes.
+2. **A4.** Response redaction on by default. Minimal policies that omit the flag start redacting.
+3. **A5 / A6.** Audit `would_deny` in warn and observe, and print a loud observe banner.
+4. **A16–A18.** Sign `SHA256SUMS` with minisign or keyless cosign via GitHub OIDC. Installers verify the signature before hashes. Releases are immutable: no asset overwrite, and dispatch only for new tags.
+5. **wardmem 0.7 roles contract.** Check `origin_kind` and namespace at the proxy. This is last because it depends on the wardmem role surface.
+
+Also planned, and not in that must-have order:
+
+| Change | Why it waits |
+| --- | --- |
 | Default `tools_list: block` in enforce mode | Warn-mode deployments would start denying poisoned discovery |
-| Starter presets gain `path_allow` or `require_approval` | Existing `wardgate init` output would change |
-| `/readyz` fails while the sandbox is degraded unless the operator opted in | Health checks would change |
+| `/readyz` fails while the sandbox is degraded unless the operator opted in | Health checks would change. `/readyz` may stay for 0.7.0. |
 | Audit event `sandbox_degraded` | New audit decision name |
 | Require bearer auth on loopback HTTP | Breaks current local unauthenticated `wardgate run` |
 | Observe mode still redacts responses | Changes observe semantics |
-| Sign `SHA256SUMS` and pin the installer URL to a release tag | Needs a signing key and release process |
 | Refuse skill-lock capability `*` | Existing locks that use `*` would fail closed |
 
-Safe items already landed without a version bump: client-policy load
-failures deny, detector lock failures deny, unknown IFC labels are
-rejected, child `PATH` drops world-writable entries, witness-server
-refuses a non-loopback bind, degraded sandbox prints a loud warning,
-installer digests must be 64-hex.
+Already landed without a version bump: client-policy load failures deny
+and are audited as `client_policy_unavailable`, detector lock failures
+deny, unknown IFC labels fail closed, child `PATH` drops relative and
+world-writable entries, witness-server refuses a non-loopback bind,
+degraded sandbox prints a loud warning, installer digests must be 64-hex,
+sessions are keyed by `(client_id, session_id)` with TTL and a bounded
+`mcp-session-id`, and unknown JSON-RPC methods are denied with an audited
+error unless listed in `methods_allow`.
 
 ## Roles contract compatible with wardmem 0.7
 
@@ -110,10 +121,16 @@ Target direction, not a promise:
 
 ## Migration notes
 
-1. **Unknown MCP methods.** Clients that call `prompts/list`,
-   `sampling/createMessage` or custom methods must add YAML rules or an
-   allowlist entry. Handshake methods `initialize`, `tools/list` and
-   `notifications/*` stay forwarded.
+1. **Unknown MCP methods.** This change already denies methods outside the
+   lifecycle allowlist. Clients that call `resources/subscribe`,
+   `sampling/createMessage` or a custom method must list that method in
+   `defaults.methods_allow`. The client receives a JSON-RPC error:
+   `method <name> denied by wardgate policy; allow it via methods_allow`.
+   `prompts/get` and `completion/complete` are authorized like `tools/call`,
+   using the prompt or completion name as the tool name. Lifecycle methods
+   `initialize`, `ping`, `notifications/*`, `tools/list`, `resources/list`,
+   `resources/templates/list`, `prompts/list` and `logging/setLevel` stay
+   forwarded. `prompts/list` is lifecycle; `prompts/get` is not.
 2. **Response redaction default.** Policies that relied on the schema
    default `false` must set `redact_secrets_in_responses: false`
    explicitly to keep the old behaviour.

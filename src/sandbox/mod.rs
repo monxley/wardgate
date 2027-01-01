@@ -77,7 +77,9 @@ pub fn warn_degraded(reason: &str) {
 pub fn sanitized_child_path() -> Option<std::ffi::OsString> {
     let path = std::env::var_os("PATH")?;
     let kept: Vec<_> = std::env::split_paths(&path)
-        .filter(|entry| !entry.as_os_str().is_empty() && !path_is_world_writable(entry))
+        .filter(|entry| {
+            entry.is_absolute() && !entry.as_os_str().is_empty() && !path_is_world_writable(entry)
+        })
         .collect();
     std::env::join_paths(kept).ok()
 }
@@ -445,5 +447,31 @@ mod tests {
         #[cfg(unix)]
         assert!(!std::env::split_paths(&cleaned).any(|entry| entry == writable));
         let _ = cleaned;
+    }
+
+    #[test]
+    fn sanitized_path_drops_relative_entries() {
+        let original = std::env::var_os("PATH");
+        let joined = std::env::join_paths([
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("bin"),
+            std::path::PathBuf::from("/usr/bin"),
+        ])
+        .unwrap();
+        std::env::set_var("PATH", &joined);
+        let cleaned = sanitized_child_path().unwrap();
+        if let Some(path) = original {
+            std::env::set_var("PATH", path);
+        }
+        let entries: Vec<_> = std::env::split_paths(&cleaned).collect();
+        assert!(!entries
+            .iter()
+            .any(|entry| entry == std::path::Path::new(".")));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry == std::path::Path::new("bin")));
+        assert!(entries
+            .iter()
+            .any(|entry| entry == std::path::Path::new("/usr/bin")));
     }
 }

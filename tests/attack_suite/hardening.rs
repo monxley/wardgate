@@ -106,6 +106,7 @@ async fn percent_encoded_secret_is_blocked() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };
@@ -167,6 +168,7 @@ async fn observe_mode_logs_without_blocking() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };
@@ -214,6 +216,7 @@ async fn gateway_redacts_with_tools_list_warn_default() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };

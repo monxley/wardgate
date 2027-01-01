@@ -5,10 +5,10 @@ synthetic attack corpus and records proxy latency, throughput and RSS.
 
 ## What it measures
 
-- **FPR / FNR** on `benches/corpus/corpus.json`. Benign cases should be
-  allowed. Malicious cases cover secret leaks, exfiltration, path escape,
-  SSRF, policy bypass and prompt-injection phrases. Setup cases are not
-  scored.
+- **FPR / FNR** on `benches/corpus/corpus.json`, reported with Wilson 95%
+  intervals. The public corpus has at least 100 benign and 100 malicious
+  cases, including quoted override phrases as benign review text. Setup
+  cases are not scored.
 - **Latency** of a stdio `tools/call` round trip, direct versus
   `wardgate wrap`, reported as p50 / p95 / p99 microseconds.
 - **Throughput** in calls per second for the same echo workload.

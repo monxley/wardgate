@@ -60,6 +60,10 @@
         "false_negative",
         "fpr",
         "fnr",
+        "fpr_ci95",
+        "fnr_ci95",
+        "benign_n",
+        "malicious_n",
         "cases"
       ],
       "properties": {
@@ -69,6 +73,10 @@
         "false_negative": { "type": "integer" },
         "fpr": { "type": "number" },
         "fnr": { "type": "number" },
+        "fpr_ci95": { "$ref": "#/$defs/interval" },
+        "fnr_ci95": { "$ref": "#/$defs/interval" },
+        "benign_n": { "type": "integer" },
+        "malicious_n": { "type": "integer" },
         "cases": { "type": "array" }
       }
     },
@@ -100,6 +108,14 @@
     }
   },
   "$defs": {
+    "interval": {
+      "type": "object",
+      "required": ["low", "high"],
+      "properties": {
+        "low": { "type": "number" },
+        "high": { "type": "number" }
+      }
+    },
     "percentiles": {
       "type": "object",
       "required": ["p50", "p95", "p99"],

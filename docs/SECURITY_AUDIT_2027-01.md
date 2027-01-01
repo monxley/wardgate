@@ -34,18 +34,18 @@ Severity: critical, high, medium, low, info.
 
 | ID | Severity | Location | Finding | Proposed fix | Fixed in this PR |
 | --- | --- | --- | --- | --- | --- |
-| A1 | High | `src/transport/mod.rs:252-266` (was fail-open) | A missing or invalid per-client policy was logged and the client continued under the gateway default policy, which can be wider than the intended client policy. A poisoned `client_policies` lock also fell back to the default engine. | Deny the client until its policy loads. Do not fall back. | Yes |
-| A2 | High | `src/transport/jsonrpc.rs:56`, `src/transport/mod.rs:821-840` | Only `tools/call` and `resources/read` are authorized. Other methods, including `prompts/*`, `sampling/*`, `completion/*` and custom methods, are forwarded with no policy, scanner or approval check. Handshake methods must pass; the current allow-by-omission is broader than that. | Allowlist protocol methods. Default-deny or policy-gate the rest. Breaking for clients that use those methods. | No — 0.7.0 |
+| A1 | High | `src/transport/mod.rs` | A missing or invalid per-client policy was logged and the client continued under the gateway default policy. Early deny paths also skipped the audit record. | Deny the client, and record `client_policy_unavailable`. | Yes |
+| A2 | High | `src/transport/jsonrpc.rs`, `src/transport/mod.rs` | Only `tools/call` and `resources/read` were authorized. Other methods were forwarded with no policy check. | Lifecycle allowlist. Authorize `prompts/get` and `completion/complete` as tools. Deny the rest with an audited JSON-RPC error unless listed in `methods_allow`. | Yes — breaking for non-standard methods |
 | A3 | High | `src/init.rs:93-98`, `src/init.rs:114-119` | Starter presets allow `read*`, `list*`, `search*` or `get*` with no `path_allow`. Path checks run only for constrained rules, so a tool such as `read_file` can request an absolute path outside the intended tree. | Ship presets with `path_allow` or `require_approval`. Breaking for existing starter policies. | No — 0.7.0 |
 | A4 | Medium | `src/policy/schema.rs:171` | Schema default `redact_secrets_in_responses` is `false`. Pre-call secret hits deny, but tool results are not redacted unless the policy enables it. Init presets and `examples/policy.yaml` already set `true`. | Default the flag to `true`. Breaking for minimal policies that omit it. | No — 0.7.0 |
 | A5 | Medium | `src/policy/schema.rs:178` | `tools_list` defaults to `warn`, so a poisoned discovery list is audited and still forwarded. Documented in `SECURITY.md`. | Default enforce profiles to `block`. Breaking. | No — 0.7.0 |
 | A6 | Medium | `src/transport/mod.rs:452-458`, `src/transport/mod.rs:663` | `--observe` / `defaults.observe` records would-be denials and still forwards the request. Observe also skips response redaction even when `redact_secrets_in_responses` is true. Documented residual for request enforcement; redaction skip is easy to miss. | Keep observe opt-in. Still redact responses, or refuse `observe` together with redaction. Debatable. | No — 0.7.0 |
 | A7 | Medium | `src/policy/engine.rs:206-227` (was fail-open) | Egress meter lock poison returned no trip, so the call continued. | Treat lock failure as a deny trip. | Yes |
 | A8 | Medium | `src/policy/engine.rs:228-245` (was fail-open) | CUSUM lock poison returned `false`, so the anomaly gate did not fire. | Treat lock failure as a trip. | Yes |
-| A9 | Medium | `src/session.rs:230-259` (was fail-open) | Session taint lock poison or a full session map returned “not tainted”, so `no-exfil-after-dotenv` and similar sinks did not fire. | Treat overflow and lock failure as tainted. | Yes |
-| A10 | Medium | `src/ifc.rs:39-51`, `src/policy/schema.rs:509-523` | Unknown IFC labels silently became `public` / `trusted`, weakening escalation. | Reject unknown labels at policy load. | Yes |
-| A11 | Medium | `src/sandbox/mod.rs:100-114`, `src/sandbox/mod.rs:220-225` (was incomplete) | World-writable `PATH` entries were warned as “ignored” for binary resolve, but the child still inherited the full `PATH`. | Strip empty and world-writable entries from the child `PATH`. | Yes |
-| A12 | Medium | `src/audit/witness_server.rs:50-54` (was unbound) | `witness-server` defaulted to `127.0.0.1:8788` but accepted a non-loopback `--listen` with no bearer auth. Checkpoint signatures still had to verify; the control plane was otherwise open. | Refuse a non-loopback witness bind. | Yes |
+| A9 | Medium | `src/session.rs` | Session taint lock poison or a full session map returned “not tainted”. A later global overflow flag let one client taint every session. | Key sessions by `(client_id, session_id)`. Taint only the overflowing key. Expire idle sessions. Validate `mcp-session-id`. Keep lock poison fail-closed for the process. | Yes |
+| A10 | Medium | `src/ifc.rs`, `src/policy/schema.rs` | Unknown IFC labels silently became `public` / `trusted`. | Reject unknown labels at policy load, and map unknown parse values to `Secret` / `Untrusted`. | Yes |
+| A11 | Medium | `src/sandbox/mod.rs` | The child inherited world-writable and relative `PATH` entries. | Strip empty, relative and world-writable entries from the child `PATH`. | Yes |
+| A12 | Medium | `src/audit/witness_server.rs` | `witness-server` accepted a non-loopback `--listen` with no bearer auth. | Refuse a non-loopback witness bind. Loopback on a multi-user host is reachable by every local user and is not authentication. | Yes |
 | A13 | Medium | `src/main.rs:766-779`, `src/sandbox/mod.rs:70-75` | Degraded sandbox was a `tracing` warning. `--observe` did not increment `wardgate_degraded_sandbox_total`. `/readyz` stayed ready. No dedicated audit decision. | Print a loud `WARNING:` on stderr. Count observe degrade. Later: fail `/readyz` and write an audit event. | Partial — loud warning and metric now; readyz/audit in 0.7.0 |
 | A14 | Medium | `src/policy/engine.rs:131-141` | One allowed `domain_allow`, `tcp_ports` or `network_allow` entry restores host networking for the whole wrap child. Documented residual. | Keep netns isolation and mediate egress in the proxy. Design change. | No — 0.7.0 |
 | A15 | Medium | `src/approval/mod.rs:164`, `src/approval/mod.rs:246` | Approval TTY prompts and webhook POSTs include raw tool arguments, which can contain secrets. Audit stores `args_hash` only. | Send hashes or redacted previews by default. | No — 0.7.0 |
@@ -85,9 +85,11 @@ Already fail-closed before this change:
 - Non-loopback HTTP and admin binds require bearer auth
 - Linux enforce wrap requires the sandbox unless `--observe` or `--allow-degraded-sandbox`
 
-Fixed in this pull request: A1, A7, A8, A9, A10, A11, A12, A13 (warning), A24, A25, A26.
+Fixed in this pull request: A1, A2, A7, A8, A9, A10, A11, A12, A13 (warning), A24, A25, A26.
 
-Left for 0.7.0 because they are breaking or debatable: A2, A3, A4, A5, A6, A13 (readyz/audit), A14, A15, A16, A17, A18, A21, A22, A23, A32, A34.
+Left for 0.7.0 because they are breaking or debatable: A3, A4, A5, A6, A13 (readyz/audit), A14, A15, A16, A17, A18, A21, A22, A23, A32, A34.
+
+Session identifiers from `mcp-session-id` are now validated and scoped to the client. A flood of session ids taints only the overflowing key for that client. Loopback listeners remain reachable by every local user on a multi-user host; loopback is not authentication.
 
 ## Degraded sandbox
 
@@ -121,7 +123,7 @@ and observe mode returning unredacted responses (A6).
 
 ## Reviewer attention
 
-1. Method passthrough (A2) is the largest remaining authorization gap.
+1. Method gating now denies unknown methods. Review `methods_allow` and the `prompts/get` tool-name mapping.
 2. Starter presets (A3) can allow broad reads without path constraints.
 3. Unsigned `SHA256SUMS` and `curl \| sh` from `main` (A16, A17).
 4. Release dispatch `--clobber` (A18).

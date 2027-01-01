@@ -2,17 +2,17 @@ use crate::ifc::Label;
 use crate::scanner::{self, SecretConfig};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 const MAX_INFLIGHT: usize = 8192;
 const INFLIGHT_TTL: Duration = Duration::from_secs(300);
 const MAX_SESSIONS: usize = 4096;
+const MAX_SESSIONS_PER_CLIENT: usize = 256;
+const SESSION_TTL: Duration = Duration::from_secs(1800);
+const MAX_SESSION_ID_LEN: usize = 128;
 const WINDOW_BYTES: usize = 64;
 const WINDOW_CALLS: usize = 4;
 const MAX_SHAPE: usize = 4096;
@@ -38,16 +38,39 @@ struct Window {
     recent: VecDeque<String>,
 }
 
+type Scope = (String, String);
+
 #[derive(Default)]
+struct SessionMaps {
+    taint: HashMap<Scope, Vec<String>>,
+    windows: HashMap<Scope, Window>,
+    labels: HashMap<Scope, Label>,
+    values: HashMap<Scope, VecDeque<[u8; 32]>>,
+    pins: HashMap<Scope, PinnedTools>,
+    seen: HashMap<Scope, Instant>,
+    overflow: HashSet<Scope>,
+}
+
 pub struct Sessions {
-    inflight: Mutex<HashMap<(String, String), InflightEntry>>,
-    taint: Mutex<HashMap<String, Vec<String>>>,
-    windows: Mutex<HashMap<String, Window>>,
+    inflight: Mutex<HashMap<(String, String, String), InflightEntry>>,
+    maps: Mutex<SessionMaps>,
     shapes: Mutex<HashMap<String, String>>,
-    labels: Mutex<HashMap<String, Label>>,
-    values: Mutex<HashMap<String, VecDeque<[u8; 32]>>>,
-    pins: Mutex<HashMap<String, PinnedTools>>,
-    taint_overflow: AtomicBool,
+    ttl: Duration,
+    max_sessions: usize,
+    max_per_client: usize,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            inflight: Mutex::default(),
+            maps: Mutex::default(),
+            shapes: Mutex::default(),
+            ttl: SESSION_TTL,
+            max_sessions: MAX_SESSIONS,
+            max_per_client: MAX_SESSIONS_PER_CLIENT,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -61,6 +84,27 @@ pub fn session_key(session: Option<&str>) -> &str {
     session.filter(|s| !s.is_empty()).unwrap_or("default")
 }
 
+pub fn client_key(client: Option<&str>) -> &str {
+    client.unwrap_or("")
+}
+
+pub fn scope_key(client: Option<&str>, session: Option<&str>) -> Scope {
+    (
+        client_key(client).to_owned(),
+        session_key(session).to_owned(),
+    )
+}
+
+/// MCP session ids are opaque, but they must be bounded and free of separators
+/// that would collide with the internal `(client_id, session_id)` key.
+pub fn validate_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SESSION_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 pub fn rpc_id_key(id: &Value) -> Option<String> {
     match id {
         Value::String(s) if s.len() <= 256 => Some(format!("s:{s}")),
@@ -71,6 +115,70 @@ pub fn rpc_id_key(id: &Value) -> Option<String> {
 }
 
 impl Sessions {
+    #[cfg(test)]
+    pub fn for_test(ttl: Duration, max_sessions: usize, max_per_client: usize) -> Self {
+        Self {
+            inflight: Mutex::default(),
+            maps: Mutex::default(),
+            shapes: Mutex::default(),
+            ttl,
+            max_sessions,
+            max_per_client,
+        }
+    }
+
+    fn secret_untrusted() -> Label {
+        Label {
+            confidentiality: crate::ifc::Confidentiality::Secret,
+            integrity: crate::ifc::Integrity::Untrusted,
+        }
+    }
+
+    fn expire_maps(&self, maps: &mut SessionMaps) {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        let stale: Vec<Scope> = maps
+            .seen
+            .iter()
+            .filter(|(_, seen)| now.duration_since(**seen) >= ttl)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            maps.taint.remove(&key);
+            maps.windows.remove(&key);
+            maps.labels.remove(&key);
+            maps.values.remove(&key);
+            maps.pins.remove(&key);
+            maps.seen.remove(&key);
+            maps.overflow.remove(&key);
+        }
+    }
+
+    fn client_sessions(maps: &SessionMaps, client: &str) -> usize {
+        maps.seen.keys().filter(|(c, _)| c == client).count()
+    }
+
+    fn admit(&self, maps: &mut SessionMaps, key: &Scope) -> bool {
+        self.expire_maps(maps);
+        if maps.seen.contains_key(key) {
+            maps.seen.insert(key.clone(), Instant::now());
+            maps.overflow.remove(key);
+            return true;
+        }
+        if maps.seen.len() >= self.max_sessions
+            || Self::client_sessions(maps, &key.0) >= self.max_per_client
+        {
+            maps.overflow.insert(key.clone());
+            return false;
+        }
+        maps.seen.insert(key.clone(), Instant::now());
+        true
+    }
+
+    fn overflowed(maps: &SessionMaps, key: &Scope) -> bool {
+        maps.overflow.contains(key) && !maps.seen.contains_key(key)
+    }
+
     pub fn remember(&self, session: Option<&str>, client_id: Option<&str>, id: &Value, tool: &str) {
         let Some(id_key) = rpc_id_key(id) else {
             return;
@@ -92,7 +200,11 @@ impl Sessions {
             }
         }
         map.insert(
-            (session_key(session).to_owned(), id_key),
+            (
+                client_key(client_id).to_owned(),
+                session_key(session).to_owned(),
+                id_key,
+            ),
             InflightEntry {
                 call: Inflight {
                     tool: tool.to_owned(),
@@ -103,193 +215,213 @@ impl Sessions {
         );
     }
 
-    pub fn take(&self, session: Option<&str>, id: &Value) -> Option<Inflight> {
+    pub fn take(
+        &self,
+        session: Option<&str>,
+        client_id: Option<&str>,
+        id: &Value,
+    ) -> Option<Inflight> {
         let id_key = rpc_id_key(id)?;
         let Ok(mut map) = self.inflight.lock() else {
             return None;
         };
         Self::expire(&mut map);
-        map.remove(&(session_key(session).to_owned(), id_key))
-            .map(|e| e.call)
+        map.remove(&(
+            client_key(client_id).to_owned(),
+            session_key(session).to_owned(),
+            id_key,
+        ))
+        .map(|e| e.call)
     }
 
-    pub fn lookup(&self, session: Option<&str>, bytes: &[u8]) -> Inflight {
+    pub fn lookup(&self, session: Option<&str>, client_id: Option<&str>, bytes: &[u8]) -> Inflight {
         let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
             return Inflight::default();
         };
         value
             .get("id")
-            .and_then(|id| self.take(session, id))
+            .and_then(|id| self.take(session, client_id, id))
             .unwrap_or_default()
     }
 
-    pub fn close(&self, session: Option<&str>) {
-        let key = session_key(session).to_owned();
+    pub fn close(&self, session: Option<&str>, client_id: Option<&str>) {
+        let key = scope_key(client_id, session);
         if let Ok(mut map) = self.inflight.lock() {
-            map.retain(|(s, _), _| s != &key);
+            map.retain(|(c, s, _), _| !(c == &key.0 && s == &key.1));
         }
-        if let Ok(mut taint) = self.taint.lock() {
-            taint.remove(&key);
-        }
-        if let Ok(mut windows) = self.windows.lock() {
-            windows.remove(&key);
-        }
-        if let Ok(mut labels) = self.labels.lock() {
-            labels.remove(&key);
-        }
-        if let Ok(mut values) = self.values.lock() {
-            values.remove(&key);
-        }
-        if let Ok(mut pins) = self.pins.lock() {
-            pins.remove(&key);
+        if let Ok(mut maps) = self.maps.lock() {
+            maps.taint.remove(&key);
+            maps.windows.remove(&key);
+            maps.labels.remove(&key);
+            maps.values.remove(&key);
+            maps.pins.remove(&key);
+            maps.seen.remove(&key);
+            maps.overflow.remove(&key);
         }
     }
 
-    pub fn join_label(&self, session: Option<&str>, label: Label) {
-        let key = session_key(session).to_owned();
-        if let Ok(mut labels) = self.labels.lock() {
-            if labels.len() >= MAX_SESSIONS && !labels.contains_key(&key) {
-                self.taint_overflow.store(true, Ordering::Relaxed);
-                return;
+    pub fn join_label(&self, session: Option<&str>, client_id: Option<&str>, label: Label) {
+        let key = scope_key(client_id, session);
+        let Ok(mut maps) = self.maps.lock() else {
+            return;
+        };
+        if !self.admit(&mut maps, &key) {
+            return;
+        }
+        let current = maps.labels.entry(key).or_default();
+        *current = current.join(label);
+    }
+
+    pub fn label(&self, session: Option<&str>, client_id: Option<&str>) -> Label {
+        let key = scope_key(client_id, session);
+        match self.maps.lock() {
+            Ok(mut maps) => {
+                self.expire_maps(&mut maps);
+                if Self::overflowed(&maps, &key) {
+                    return Self::secret_untrusted();
+                }
+                maps.labels.get(&key).copied().unwrap_or_default()
             }
-            let current = labels.entry(key).or_default();
-            *current = current.join(label);
-        } else {
-            self.taint_overflow.store(true, Ordering::Relaxed);
+            Err(_) => Self::secret_untrusted(),
         }
     }
 
-    pub fn label(&self, session: Option<&str>) -> Label {
-        if self.taint_overflow.load(Ordering::Relaxed) {
-            return Label {
-                confidentiality: crate::ifc::Confidentiality::Secret,
-                integrity: crate::ifc::Integrity::Untrusted,
-            };
-        }
-        match self.labels.lock() {
-            Ok(m) => m.get(session_key(session)).copied().unwrap_or_default(),
-            Err(_) => Label {
-                confidentiality: crate::ifc::Confidentiality::Secret,
-                integrity: crate::ifc::Integrity::Untrusted,
-            },
-        }
-    }
-
-    pub fn remember_value(&self, session: Option<&str>, text: &str) {
+    pub fn remember_value(&self, session: Option<&str>, client_id: Option<&str>, text: &str) {
         if text.len() < 8 {
             return;
         }
         let digest = blake3::derive_key("wardgate v1 taint-value", text.as_bytes());
-        let key = session_key(session).to_owned();
-        if let Ok(mut values) = self.values.lock() {
-            if values.len() >= MAX_SESSIONS && !values.contains_key(&key) {
-                return;
-            }
-            let ring = values.entry(key).or_default();
-            if ring.len() >= MAX_TAINT_VALUES {
-                ring.pop_front();
-            }
-            ring.push_back(digest);
+        let key = scope_key(client_id, session);
+        let Ok(mut maps) = self.maps.lock() else {
+            return;
+        };
+        if !self.admit(&mut maps, &key) {
+            return;
         }
+        let ring = maps.values.entry(key).or_default();
+        if ring.len() >= MAX_TAINT_VALUES {
+            ring.pop_front();
+        }
+        ring.push_back(digest);
     }
 
-    pub fn sees_tainted_value(&self, session: Option<&str>, text: &str) -> bool {
+    pub fn sees_tainted_value(
+        &self,
+        session: Option<&str>,
+        client_id: Option<&str>,
+        text: &str,
+    ) -> bool {
         if text.len() < 8 {
             return false;
         }
         let digest = blake3::derive_key("wardgate v1 taint-value", text.as_bytes());
-        self.values
-            .lock()
-            .ok()
-            .and_then(|m| {
-                m.get(session_key(session))
+        let key = scope_key(client_id, session);
+        match self.maps.lock() {
+            Ok(mut maps) => {
+                self.expire_maps(&mut maps);
+                if Self::overflowed(&maps, &key) {
+                    return true;
+                }
+                maps.values
+                    .get(&key)
                     .map(|ring| ring.iter().any(|item| item == &digest))
-            })
-            .unwrap_or(false)
-    }
-
-    pub fn store_pin(&self, session: Option<&str>, pin: PinnedTools) {
-        if let Ok(mut pins) = self.pins.lock() {
-            pins.insert(session_key(session).to_owned(), pin);
-        }
-    }
-
-    pub fn pin(&self, session: Option<&str>) -> Option<PinnedTools> {
-        self.pins
-            .lock()
-            .ok()
-            .and_then(|m| m.get(session_key(session)).cloned())
-    }
-
-    pub fn clear_pin(&self, session: Option<&str>) {
-        if let Ok(mut pins) = self.pins.lock() {
-            pins.remove(session_key(session));
-        }
-    }
-
-    pub fn mark_taint(&self, session: Option<&str>, rule: &str) {
-        if rule.is_empty() {
-            return;
-        }
-        let key = session_key(session).to_owned();
-        if let Ok(mut taint) = self.taint.lock() {
-            if taint.len() >= MAX_SESSIONS && !taint.contains_key(&key) {
-                self.taint_overflow.store(true, Ordering::Relaxed);
-                return;
+                    .unwrap_or(false)
             }
-            let labels = taint.entry(key).or_default();
-            if !labels.iter().any(|l| l == rule) {
-                labels.push(rule.to_owned());
-            }
-        } else {
-            self.taint_overflow.store(true, Ordering::Relaxed);
-        }
-    }
-
-    pub fn tainted(&self, session: Option<&str>, rule: &str) -> bool {
-        if self.taint_overflow.load(Ordering::Relaxed) {
-            return true;
-        }
-        match self.taint.lock() {
-            Ok(t) => t
-                .get(session_key(session))
-                .map(|labels| labels.iter().any(|l| l == rule))
-                .unwrap_or(false),
             Err(_) => true,
         }
     }
 
-    pub fn request_window(&self, session: Option<&str>) -> String {
-        self.windows
+    pub fn store_pin(&self, session: Option<&str>, client_id: Option<&str>, pin: PinnedTools) {
+        let key = scope_key(client_id, session);
+        if let Ok(mut maps) = self.maps.lock() {
+            if self.admit(&mut maps, &key) {
+                maps.pins.insert(key, pin);
+            }
+        }
+    }
+
+    pub fn pin(&self, session: Option<&str>, client_id: Option<&str>) -> Option<PinnedTools> {
+        let key = scope_key(client_id, session);
+        self.maps.lock().ok().and_then(|mut maps| {
+            self.expire_maps(&mut maps);
+            maps.pins.get(&key).cloned()
+        })
+    }
+
+    pub fn clear_pin(&self, session: Option<&str>, client_id: Option<&str>) {
+        let key = scope_key(client_id, session);
+        if let Ok(mut maps) = self.maps.lock() {
+            maps.pins.remove(&key);
+        }
+    }
+
+    pub fn mark_taint(&self, session: Option<&str>, client_id: Option<&str>, rule: &str) {
+        if rule.is_empty() {
+            return;
+        }
+        let key = scope_key(client_id, session);
+        let Ok(mut maps) = self.maps.lock() else {
+            return;
+        };
+        if !self.admit(&mut maps, &key) {
+            return;
+        }
+        let labels = maps.taint.entry(key).or_default();
+        if !labels.iter().any(|l| l == rule) {
+            labels.push(rule.to_owned());
+        }
+    }
+
+    pub fn tainted(&self, session: Option<&str>, client_id: Option<&str>, rule: &str) -> bool {
+        let key = scope_key(client_id, session);
+        match self.maps.lock() {
+            Ok(mut maps) => {
+                self.expire_maps(&mut maps);
+                if Self::overflowed(&maps, &key) {
+                    return true;
+                }
+                maps.taint
+                    .get(&key)
+                    .map(|labels| labels.iter().any(|l| l == rule))
+                    .unwrap_or(false)
+            }
+            Err(_) => true,
+        }
+    }
+
+    pub fn request_window(&self, session: Option<&str>, client_id: Option<&str>) -> String {
+        let key = scope_key(client_id, session);
+        self.maps
             .lock()
             .ok()
-            .and_then(|w| w.get(session_key(session)).map(|w| w.request_tail.clone()))
+            .and_then(|maps| maps.windows.get(&key).map(|w| w.request_tail.clone()))
             .unwrap_or_default()
     }
 
-    pub fn response_window(&self, session: Option<&str>) -> String {
-        self.windows
+    pub fn response_window(&self, session: Option<&str>, client_id: Option<&str>) -> String {
+        let key = scope_key(client_id, session);
+        self.maps
             .lock()
             .ok()
-            .and_then(|w| w.get(session_key(session)).map(|w| w.response_tail.clone()))
+            .and_then(|maps| maps.windows.get(&key).map(|w| w.response_tail.clone()))
             .unwrap_or_default()
     }
 
-    pub fn push_request(&self, session: Option<&str>, text: &str) {
-        self.push(session, text, true);
+    pub fn push_request(&self, session: Option<&str>, client_id: Option<&str>, text: &str) {
+        self.push(session, client_id, text, true);
     }
 
-    pub fn push_response(&self, session: Option<&str>, text: &str) {
-        self.push(session, text, false);
+    pub fn push_response(&self, session: Option<&str>, client_id: Option<&str>, text: &str) {
+        self.push(session, client_id, text, false);
     }
 
-    fn push(&self, session: Option<&str>, text: &str, request: bool) {
-        let key = session_key(session).to_owned();
-        if let Ok(mut windows) = self.windows.lock() {
-            if windows.len() >= MAX_SESSIONS && !windows.contains_key(&key) {
+    fn push(&self, session: Option<&str>, client_id: Option<&str>, text: &str, request: bool) {
+        let key = scope_key(client_id, session);
+        if let Ok(mut maps) = self.maps.lock() {
+            if !self.admit(&mut maps, &key) {
                 return;
             }
-            let window = windows.entry(key).or_default();
+            let window = maps.windows.entry(key).or_default();
             let tail = tail_bytes(text, WINDOW_BYTES);
             if request {
                 window.request_tail = tail;
@@ -326,7 +458,7 @@ impl Sessions {
         self.shapes.lock().ok().and_then(|s| s.get(tool).cloned())
     }
 
-    fn expire(map: &mut HashMap<(String, String), InflightEntry>) {
+    fn expire(map: &mut HashMap<(String, String, String), InflightEntry>) {
         let now = Instant::now();
         map.retain(|_, entry| now.duration_since(entry.inserted) < INFLIGHT_TTL);
     }
@@ -480,10 +612,62 @@ mod tests {
     fn correlates_and_expires_bound() {
         let sessions = Sessions::default();
         sessions.remember(Some("s1"), Some("alpha"), &json!(7), "echo");
-        let found = sessions.take(Some("s1"), &json!(7)).unwrap();
+        let found = sessions.take(Some("s1"), Some("alpha"), &json!(7)).unwrap();
         assert_eq!(found.tool, "echo");
         assert_eq!(found.client_id, "alpha");
-        assert!(sessions.take(Some("s1"), &json!(7)).is_none());
+        assert!(sessions
+            .take(Some("s1"), Some("alpha"), &json!(7))
+            .is_none());
+        assert!(sessions.take(Some("s1"), Some("beta"), &json!(7)).is_none());
+    }
+
+    #[test]
+    fn session_id_validation_rejects_unsafe_values() {
+        assert!(validate_session_id("abc-123._X"));
+        assert!(!validate_session_id(""));
+        assert!(!validate_session_id("has space"));
+        assert!(!validate_session_id("slash/id"));
+        assert!(!validate_session_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn flood_from_one_client_does_not_taint_another() {
+        let sessions = Sessions::for_test(Duration::from_secs(60), 16, 2);
+        sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
+        for i in 0..8 {
+            sessions.mark_taint(Some(&format!("a{i}")), Some("alpha"), "alpha-rule");
+        }
+        assert!(sessions.tainted(Some("a7"), Some("alpha"), "alpha-rule"));
+        assert!(!sessions.tainted(Some("keep"), Some("beta"), "alpha-rule"));
+        assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
+    }
+
+    #[test]
+    fn overflow_taints_only_the_new_key() {
+        let sessions = Sessions::for_test(Duration::from_secs(60), 8, 2);
+        sessions.mark_taint(Some("a1"), Some("alpha"), "rule");
+        sessions.mark_taint(Some("a2"), Some("alpha"), "rule");
+        sessions.mark_taint(Some("a3"), Some("alpha"), "rule");
+        assert!(sessions.tainted(Some("a3"), Some("alpha"), "rule"));
+        assert!(sessions.tainted(Some("a1"), Some("alpha"), "rule"));
+        sessions.mark_taint(Some("b1"), Some("beta"), "other");
+        assert!(sessions.tainted(Some("b1"), Some("beta"), "other"));
+        assert!(!sessions.tainted(Some("b1"), Some("beta"), "rule"));
+        assert!(!sessions.tainted(Some("a1"), Some("beta"), "rule"));
+    }
+
+    #[test]
+    fn ttl_releases_a_slot_without_touching_other_clients() {
+        let sessions = Sessions::for_test(Duration::from_millis(30), 8, 1);
+        sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
+        sessions.mark_taint(Some("old"), Some("alpha"), "alpha-rule");
+        sessions.mark_taint(Some("new"), Some("alpha"), "alpha-rule");
+        assert!(sessions.tainted(Some("new"), Some("alpha"), "alpha-rule"));
+        std::thread::sleep(Duration::from_millis(40));
+        sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
+        sessions.mark_taint(Some("fresh"), Some("alpha"), "alpha-rule");
+        assert!(sessions.tainted(Some("fresh"), Some("alpha"), "alpha-rule"));
+        assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
     }
 
     #[test]

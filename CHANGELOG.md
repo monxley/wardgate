@@ -9,10 +9,17 @@ Safe hardening on top of 0.6.1. Existing YAML stays valid. This change does not 
 - A missing or invalid per-client policy now denies that client instead of falling back to the gateway default.
 - Egress, CUSUM and session-taint lock failures deny or treat the session as tainted.
 - Unknown IFC confidentiality or integrity labels are rejected at policy load.
-- Wrapped children no longer inherit world-writable `PATH` entries.
+- Wrapped children no longer inherit world-writable or relative `PATH` entries.
+- Session state is keyed by `(client_id, session_id)`. A full map taints only the new key. `mcp-session-id` is length- and charset-limited, and idle sessions expire.
+- Unknown IFC labels map to `Secret` / `Untrusted` at parse time as well as being rejected at policy load.
+- A client-policy load failure is audited as `client_policy_unavailable`.
 - `witness-server` refuses a non-loopback listen address.
 - `--allow-degraded-sandbox` and `--observe` print a loud stderr warning. Observe now increments the degraded-sandbox metric.
 - Installers reject `SHA256SUMS` entries that are not 64-hex SHA-256 digests.
+
+### Changed
+
+- Unknown JSON-RPC methods are denied by default. The client receives error `-32001` with `method <name> denied by wardgate policy; allow it via methods_allow`, and the denial is audited. Lifecycle methods stay forwarded. `prompts/get` and `completion/complete` go through tool policy. List an extra method in `defaults.methods_allow`. This breaks clients that used non-standard methods without an allowlist entry.
 
 ### Added
 

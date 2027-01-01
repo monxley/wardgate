@@ -8,11 +8,42 @@ pub struct Call {
     pub id: Option<Value>,
     pub request: ApprovalRequest,
 }
+
+#[derive(Debug)]
+pub enum Frame {
+    Response,
+    Lifecycle,
+    Call(Box<Call>),
+    Unknown { method: String, id: Option<Value> },
+}
+
 pub fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
+
+pub fn method_denied(id: Value, method: &str) -> Value {
+    error(
+        id,
+        -32001,
+        &format!("method {method} denied by wardgate policy; allow it via methods_allow"),
+    )
+}
+
+pub fn lifecycle_method(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "resources/list"
+            | "resources/templates/list"
+            | "prompts/list"
+            | "logging/setLevel"
+    ) || method.starts_with("notifications/")
+}
+
 /// MCP uses individual messages. Reject batches rather than bypass inspection.
-pub fn inspect(message: &Value) -> Result<Option<Call>, Value> {
+pub fn inspect(message: &Value) -> Result<Frame, Value> {
     let id = message.get("id").cloned();
     let invalid = || error(id.clone().unwrap_or_default(), -32600, "Invalid Request");
     if message["jsonrpc"] != "2.0"
@@ -27,12 +58,29 @@ pub fn inspect(message: &Value) -> Result<Option<Call>, Value> {
             && id.is_some()
             && (message.get("result").is_some() ^ message.get("error").is_some())
         {
-            return Ok(None);
+            return Ok(Frame::Response);
         }
         return Err(invalid());
     };
     let params = &message["params"];
-    let (tool, arguments) = match method {
+    let call = |tool: String, arguments: Value| {
+        Frame::Call(Box::new(Call {
+            session: None,
+            client_id: None,
+            id: id.clone(),
+            request: ApprovalRequest {
+                tool,
+                arguments,
+                nonce: String::new(),
+                exp_ns: 0,
+                policy_hash: String::new(),
+                server_id: String::new(),
+                tool_schema_hash: String::new(),
+                approval_challenge: String::new(),
+            },
+        }))
+    };
+    match method {
         "tools/call" => {
             let name = params["name"]
                 .as_str()
@@ -45,57 +93,93 @@ pub fn inspect(message: &Value) -> Result<Option<Call>, Value> {
             if !args.is_object() {
                 return Err(invalid());
             }
-            (name, args)
+            Ok(call(name.to_owned(), args))
         }
         "resources/read" => {
             if !params["uri"].is_string() {
                 return Err(invalid());
             }
-            (method, params.clone())
+            Ok(call(method.to_owned(), params.clone()))
         }
-        _ => return Ok(None),
-    };
-    Ok(Some(Call {
-        session: None,
-        client_id: None,
-        id,
-        request: ApprovalRequest {
-            tool: tool.into(),
-            arguments,
-            nonce: String::new(),
-            exp_ns: 0,
-            policy_hash: String::new(),
-            server_id: String::new(),
-            tool_schema_hash: String::new(),
-            approval_challenge: String::new(),
-        },
-    }))
+        "prompts/get" => {
+            let name = params["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(invalid)?;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !args.is_object() {
+                return Err(invalid());
+            }
+            Ok(call(name.to_owned(), args))
+        }
+        "completion/complete" => {
+            let name = params
+                .pointer("/ref/name")
+                .and_then(Value::as_str)
+                .or_else(|| params["name"].as_str())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(invalid)?;
+            Ok(call(name.to_owned(), params.clone()))
+        }
+        other if lifecycle_method(other) => Ok(Frame::Lifecycle),
+        other => Ok(Frame::Unknown {
+            method: other.to_owned(),
+            id,
+        }),
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn pass_through() {
-        for method in ["initialize", "tools/list", "notifications/initialized"] {
-            assert!(inspect(&json!({"jsonrpc":"2.0","method":method}))
-                .unwrap()
-                .is_none());
+        for method in [
+            "initialize",
+            "tools/list",
+            "notifications/initialized",
+            "ping",
+        ] {
+            assert!(matches!(
+                inspect(&json!({"jsonrpc":"2.0","method":method})).unwrap(),
+                Frame::Lifecycle
+            ));
         }
-        assert!(inspect(&json!({"jsonrpc":"2.0","id":1,"result":{}}))
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            inspect(&json!({"jsonrpc":"2.0","id":1,"result":{}})).unwrap(),
+            Frame::Response
+        ));
     }
     #[test]
     fn protected() {
         let mut m = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
-        assert_eq!(inspect(&m).unwrap().unwrap().request.tool, "x");
+        match inspect(&m).unwrap() {
+            Frame::Call(call) => assert_eq!(call.request.tool, "x"),
+            other => panic!("{other:?}"),
+        }
         m["params"] = json!({"uri":"file:///x"});
         assert!(inspect(&m).is_err());
         m["method"] = json!("resources/read");
-        assert_eq!(
-            inspect(&m).unwrap().unwrap().request.arguments["uri"],
-            "file:///x"
-        );
+        match inspect(&m).unwrap() {
+            Frame::Call(call) => assert_eq!(call.request.arguments["uri"], "file:///x"),
+            other => panic!("{other:?}"),
+        }
         assert!(inspect(&json!([m])).is_err());
+        match inspect(
+            &json!({"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"review"}}),
+        )
+        .unwrap()
+        {
+            Frame::Call(call) => assert_eq!(call.request.tool, "review"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            inspect(&json!({"jsonrpc":"2.0","id":1,"method":"resources/subscribe","params":{"uri":"file:///x"}}))
+                .unwrap(),
+            Frame::Unknown { .. }
+        ));
     }
 }

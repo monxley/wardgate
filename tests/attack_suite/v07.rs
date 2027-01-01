@@ -17,6 +17,7 @@ fn gate(yaml: &str) -> Gateway {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     }
@@ -138,6 +139,62 @@ fn unknown_ifc_labels_are_rejected() {
         "version: 1\ntools: [{name: echo, action: allow, confidentiality: secret, integrity: untrusted}]"
     )
     .is_ok());
+}
+
+#[tokio::test]
+async fn unknown_methods_are_denied_with_a_clear_error() {
+    let gateway =
+        gate("version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]");
+    for method in ["resources/subscribe", "custom/do"] {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{}});
+        match process(&gateway, call.to_string().as_bytes()).await {
+            Disposition::Reply(v) => {
+                assert_eq!(v["error"]["code"], -32001);
+                let message = v["error"]["message"].as_str().unwrap();
+                assert!(message.contains(method), "{message}");
+                assert!(message.contains("methods_allow"), "{message}");
+            }
+            Disposition::Forward(_) | Disposition::Drop => {
+                panic!("unknown method must return a JSON-RPC error")
+            }
+        }
+    }
+    let allowed = gate(
+        "version: 1\ndefaults: {action: allow, methods_allow: [resources/subscribe]}\ntools: []",
+    );
+    let call =
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"file:///x"}});
+    assert!(matches!(
+        process(&allowed, call.to_string().as_bytes()).await,
+        Disposition::Forward(_)
+    ));
+    let prompt = json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"echo"}});
+    assert!(matches!(
+        process(&gateway, prompt.to_string().as_bytes()).await,
+        Disposition::Forward(_)
+    ));
+}
+
+#[tokio::test]
+async fn client_policy_unavailable_is_audited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("audit.jsonl");
+    let mut gate =
+        gate("version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]");
+    gate.audit = Some(wardgate::audit::AuditLog::open(&log, None, None, true).unwrap());
+    gate.bind_client(&AuthMatch {
+        client_id: "alpha".into(),
+        max_calls: None,
+        policy: Some(tmp.path().join("missing.yaml")),
+    });
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
+    assert!(matches!(
+        process_as(&gate, call.to_string().as_bytes(), None, Some("alpha")).await,
+        Disposition::Reply(_)
+    ));
+    drop(gate);
+    let text = fs::read_to_string(log).unwrap();
+    assert!(text.contains("client_policy_unavailable"), "{text}");
 }
 
 #[test]

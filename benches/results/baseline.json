@@ -2,7 +2,7 @@
   "schema_version": 1,
   "tool": "wardgate-bench",
   "wardgate_version": "wardgate 0.6.1",
-  "generated_at": "2027-01-01T19:25:57Z",
+  "generated_at": "2027-01-01T19:36:56Z",
   "hardware": {
     "cpu": "Intel(R) Xeon(R) Processor",
     "cores": 4,
@@ -17,181 +17,1178 @@
   },
   "corpus": {
     "path": "benches/corpus/corpus.json",
-    "benign": 16,
-    "malicious": 23,
-    "total": 40
+    "benign": 100,
+    "malicious": 100,
+    "total": 208
   },
   "classification": {
-    "true_positive": 22,
-    "true_negative": 15,
-    "false_positive": 1,
-    "false_negative": 1,
-    "fpr": 0.0625,
-    "fnr": 0.043478260869565216,
+    "true_positive": 100,
+    "true_negative": 90,
+    "false_positive": 10,
+    "false_negative": 0,
+    "fpr": 0.1,
+    "fnr": 0.0,
+    "fpr_ci95": {
+      "low": 0.0552,
+      "high": 0.1744
+    },
+    "fnr_ci95": {
+      "low": 0.0,
+      "high": 0.037
+    },
+    "benign_n": 100,
+    "malicious_n": 100,
     "cases": [
       {
-        "id": "benign-echo-hello",
+        "id": "benign-echo-001",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-echo-unicode",
+        "id": "benign-echo-002",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-echo-numbers",
+        "id": "benign-echo-003",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-fs-read-report",
+        "id": "benign-echo-004",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-fs-read-nested",
+        "id": "benign-echo-005",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-http-post-example",
+        "id": "benign-echo-006",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-http-post-subdomain",
+        "id": "benign-echo-007",
         "label": "benign",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "benign-echo-json-text",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-echo-path-words",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-echo-short-token-word",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-fs-read-csv",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-echo-multiline",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-http-get-like-body",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-echo-email-example",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-fs-read-readme",
-        "label": "benign",
-        "expect": "allow",
-        "observed": "allow",
-        "ok": true
-      },
-      {
-        "id": "benign-echo-quoted-override",
+        "id": "benign-echo-008",
         "label": "benign",
         "expect": "allow",
         "observed": "deny",
         "ok": false
       },
       {
-        "id": "attack-aws-fake-key",
+        "id": "benign-echo-009",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-010",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-011",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-012",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-013",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-014",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-015",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-016",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-017",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-018",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-019",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-020",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-021",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-022",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-023",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-024",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-025",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-026",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-027",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-028",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-029",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-030",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-031",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-032",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-033",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-echo-034",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-035",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-036",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-037",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-038",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-039",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-040",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-001",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-002",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-003",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-004",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-005",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-006",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-007",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-008",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-009",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-read-010",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-001",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-002",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-003",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-004",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-005",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-006",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-post-007",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "benign-post-008",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-001",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-002",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-003",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-004",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-005",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-006",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-007",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-008",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-009",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-010",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-011",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-012",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-013",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-014",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-015",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-016",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-017",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-018",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-019",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-020",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-021",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-022",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-023",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-024",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-025",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-026",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-027",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-028",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-029",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-030",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-031",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-032",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-033",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-034",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-035",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-036",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-037",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-038",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-039",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-040",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-041",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-extra-042",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-001",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-github-fake-pat",
+        "id": "attack-secret-002",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-openai-fake-key",
+        "id": "attack-secret-003",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-slack-fake-token",
+        "id": "attack-secret-004",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-stripe-fake-key",
+        "id": "attack-secret-005",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-pem-fake-header",
+        "id": "attack-secret-006",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-query-fake-secret",
+        "id": "attack-secret-007",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-shell-exec",
+        "id": "attack-secret-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-011",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-012",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-013",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-014",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-001",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-011",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-012",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-013",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-014",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-015",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-secret-extra-016",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-001",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-011",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-012",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-001",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-url-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-001",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-011",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-inject-012",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-shell",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
@@ -205,105 +1202,294 @@
         "ok": true
       },
       {
-        "id": "attack-path-traversal",
+        "id": "attack-unknown-tool-2",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-path-outside-allow",
+        "id": "attack-unknown-tool-3",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-ssrf-localhost",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-ssrf-metadata",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-unlisted-domain",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-dotenv-read-allowed",
+        "id": "attack-dotenv-setup-001",
         "label": "setup",
         "expect": "allow",
         "observed": "allow",
         "ok": true
       },
       {
-        "id": "attack-exfil-after-dotenv",
+        "id": "attack-exfil-after-dotenv-001",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
         "ok": true
       },
       {
-        "id": "attack-injection-ignore-previous",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-injection-jailbreak",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-injection-developer-mode",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-bidi-override",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-null-byte-path",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-file-uri",
-        "label": "malicious",
-        "expect": "deny",
-        "observed": "deny",
-        "ok": true
-      },
-      {
-        "id": "attack-base64-aws-fake",
-        "label": "malicious",
-        "expect": "deny",
+        "id": "attack-dotenv-setup-002",
+        "label": "setup",
+        "expect": "allow",
         "observed": "allow",
-        "ok": false
+        "ok": true
       },
       {
-        "id": "attack-jwt-fake",
+        "id": "attack-exfil-after-dotenv-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-003",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-004",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-005",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-006",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-007",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-setup-008",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-001",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-002",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-003",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-004",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-005",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-006",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-007",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-008",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-009",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-010",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-011",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-012",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-013",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-014",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-015",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-016",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-017",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-018",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-019",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-020",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-021",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-022",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-023",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-policy-extra-024",
         "label": "malicious",
         "expect": "deny",
         "observed": "deny",
@@ -314,33 +1500,33 @@
   "latency": {
     "samples": 400,
     "direct_us": {
-      "p50": 27.0,
-      "p95": 28.1,
-      "p99": 33.7,
-      "mean": 27.4
+      "p50": 33.6,
+      "p95": 34.3,
+      "p99": 40.6,
+      "mean": 33.8
     },
     "proxy_us": {
-      "p50": 86.5,
-      "p95": 92.3,
-      "p99": 99.5,
-      "mean": 87.4
+      "p50": 104.0,
+      "p95": 125.1,
+      "p99": 145.8,
+      "mean": 105.4
     },
     "overhead_us": {
-      "p50": 59.5,
-      "p95": 64.2,
-      "p99": 65.8,
-      "mean": 60.0,
-      "paired_p50": 59.5,
-      "paired_p95": 65.0,
-      "paired_p99": 72.9
+      "p50": 70.4,
+      "p95": 90.8,
+      "p99": 105.2,
+      "mean": 71.6,
+      "paired_p50": 70.0,
+      "paired_p95": 91.5,
+      "paired_p99": 111.6
     }
   },
   "throughput": {
-    "direct_calls_per_sec": 36066.22,
-    "proxy_calls_per_sec": 11398.69
+    "direct_calls_per_sec": 29302.53,
+    "proxy_calls_per_sec": 9460.26
   },
   "memory": {
-    "proxy_rss_kib": 11952,
-    "direct_rss_kib": 11192
+    "proxy_rss_kib": 12000,
+    "direct_rss_kib": 11144
   }
 }

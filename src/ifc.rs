@@ -38,16 +38,16 @@ impl Label {
 
 pub fn parse_confidentiality(raw: Option<&str>) -> Confidentiality {
     match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("secret") => Confidentiality::Secret,
+        None | Some("public") => Confidentiality::Public,
         Some("internal") => Confidentiality::Internal,
-        _ => Confidentiality::Public,
+        Some("secret") | Some(_) => Confidentiality::Secret,
     }
 }
 
 pub fn parse_integrity(raw: Option<&str>) -> Integrity {
     match raw.map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("untrusted") => Integrity::Untrusted,
-        _ => Integrity::Trusted,
+        None | Some("trusted") => Integrity::Trusted,
+        Some("untrusted") | Some(_) => Integrity::Untrusted,
     }
 }
 
@@ -103,5 +103,21 @@ mod tests {
             infer_from_tool("read_secret").0.confidentiality,
             Confidentiality::Secret
         );
+    }
+
+    #[test]
+    fn unknown_labels_fail_closed() {
+        assert_eq!(parse_confidentiality(None), Confidentiality::Public);
+        assert_eq!(
+            parse_confidentiality(Some("public")),
+            Confidentiality::Public
+        );
+        assert_eq!(
+            parse_confidentiality(Some("secrete")),
+            Confidentiality::Secret
+        );
+        assert_eq!(parse_integrity(None), Integrity::Trusted);
+        assert_eq!(parse_integrity(Some("trusted")), Integrity::Trusted);
+        assert_eq!(parse_integrity(Some("untrustworthy")), Integrity::Untrusted);
     }
 }

@@ -88,7 +88,7 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
         let mut overlap = String::new();
         while let Some(line) = responses.next().await {
             let (bytes, tail) =
-                pipeline.response_overlap(line?.into_bytes(), Some("default"), &overlap)?;
+                pipeline.response_overlap(line?.into_bytes(), Some("default"), None, &overlap)?;
             overlap = tail;
             write_line(&mut *output.lock().await, &bytes).await?;
         }
