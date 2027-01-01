@@ -7,7 +7,7 @@
 # Environment:
 #   PREFIX              Directory that receives the binaries (default: $HOME/.local/bin)
 #   WARDGATE_VERSION    Pin wardgate (default: v0.7.0). Set to "latest" to opt in to the newest release.
-#   WARDMEM_VERSION     Pin wardmem (default: v0.6.1). Set to "latest" to opt in to the newest release.
+#   WARDMEM_VERSION     Pin wardmem (default: v0.7.1). Set to "latest" to opt in to the newest release.
 #   SKILL_GATE_REV      Git commit SHA for skill-gate (default: 507e2f84189bcfaa569c7d520ce47eafbfa1855d, tag v0.5.0)
 #   WARDGATE_LIBC       Linux libc: gnu (default) or musl
 #
@@ -19,7 +19,7 @@ set -eu
 DRY_RUN=0
 PREFIX_DIR="${PREFIX:-}"
 WARDGATE_VERSION="${WARDGATE_VERSION:-v0.7.0}"
-WARDMEM_VERSION="${WARDMEM_VERSION:-v0.6.1}"
+WARDMEM_VERSION="${WARDMEM_VERSION:-v0.7.1}"
 SKILL_GATE_TAG="v0.5.0"
 SKILL_GATE_REV="${SKILL_GATE_REV:-507e2f84189bcfaa569c7d520ce47eafbfa1855d}"
 WARDGATE_LIBC="${WARDGATE_LIBC:-gnu}"
@@ -40,7 +40,7 @@ Usage: install.sh [--dry-run] [--help]
 Environment:
   PREFIX              Binary directory (default: $HOME/.local/bin)
   WARDGATE_VERSION    Pin the wardgate release tag (default: v0.7.0; "latest" opts in)
-  WARDMEM_VERSION     Pin the wardmem release tag (default: v0.6.1; "latest" opts in)
+  WARDMEM_VERSION     Pin the wardmem release tag (default: v0.7.1; "latest" opts in)
   SKILL_GATE_REV      skill-gate git commit SHA (default: v0.5.0 commit)
   WARDGATE_LIBC       Linux libc variant: gnu (default) or musl
 EOF

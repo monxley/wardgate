@@ -131,7 +131,7 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 ## Live Demo (0.7.0)
 
-These terminal captures are from `wardgate 0.7.0` on this tree, running the real demo against local `wardmem 0.6.1` and `skill-gate 0.5.0`. The workspace file contains only the synthetic placeholder `DEMO_API_KEY`. The sink port and audit hash change on each run.
+These terminal captures are from `wardgate 0.7.0` on this tree, running the real demo against local `wardmem 0.7.1` and `skill-gate 0.5.0`. The workspace file contains only the synthetic placeholder `DEMO_API_KEY`. The sink port and audit hash change on each run.
 
 ![demo/run.sh with wardgate 0.7.0: skill-gate blocks the helper, the gateway redacts the synthetic dotenv key, denies the POST, and wardmem verifies the audit chain](docs/assets/v0.7.0-demo.png)
 

@@ -153,6 +153,12 @@ def run_memory(args: argparse.Namespace) -> int:
         args.data_dir,
         "--transport",
         "stdio",
+        # Wardmem 0.7 defaults stdio to Agent, which cannot memory_write.
+        # The demo recorder is an explicit orchestrator limited to notes.
+        "--stdio-role",
+        "orchestrator",
+        "--stdio-namespace",
+        "notes",
     ]
     client = McpStdio(command)
     try:
@@ -165,8 +171,8 @@ def run_memory(args: argparse.Namespace) -> int:
                     "namespace": "notes",
                     "title": "Wardgate demo block",
                     "body": args.note,
-                    "origin_kind": "owner",
-                    "author": "demo-agent",
+                    "origin_kind": "agent",
+                    "author": "demo-recorder",
                     "purpose": "record gateway decision",
                 },
             },
