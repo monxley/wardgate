@@ -406,7 +406,7 @@ struct Options {
     /// Idle session lifetime in seconds. Expiry tombstones the session until DELETE.
     #[arg(long, default_value_t = 1800)]
     session_ttl_secs: u64,
-    /// Global live-plus-tombstone session cap.
+    /// Global live-plus-tombstone session cap. HTTP mode requires at least 4.
     #[arg(long, default_value_t = 4096)]
     max_sessions: usize,
     /// Per authenticated client live-plus-tombstone cap.
@@ -746,6 +746,10 @@ async fn main() -> Result<()> {
             admin_auth_token_env,
         } => {
             let auth = load_auth(auth_token_env, auth_token_file, auth_tokens_file)?;
+            ensure!(
+                options.max_sessions >= 4,
+                "--max-sessions must be at least 4 in HTTP mode so an unauthenticated client can open a session"
+            );
             let gateway = Arc::new((*options).gateway()?);
             #[cfg(unix)]
             spawn_reload(gateway.clone());

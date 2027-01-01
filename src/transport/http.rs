@@ -33,6 +33,21 @@ fn session_missing() -> Response {
         .into_response()
 }
 
+fn session_default_rejected() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32001,
+                "message": "upstream returned reserved mcp-session-id default"
+            }
+        })),
+    )
+        .into_response()
+}
+
 fn session_saturated() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -488,7 +503,10 @@ where
             }
         } else if post && session.is_none() {
             if let Some(id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                if id != "default" && crate::session::validate_session_id(id) {
+                if id == "default" {
+                    return Ok(session_default_rejected());
+                }
+                if crate::session::validate_session_id(id) {
                     state.pipeline.session_opened_for(client_id, id);
                 }
             }
@@ -744,6 +762,52 @@ mod tests {
         assert!(gate
             .sessions
             .tainted(Some("sess1"), None, "no-exfil-after-dotenv"));
+        proxy.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_initialize_rejects_upstream_default_session() {
+        let upstream = Router::new().route(
+            "/mcp",
+            post(|body: Bytes| async move {
+                let mut response = Response::new(Body::from(body));
+                response
+                    .headers_mut()
+                    .insert("mcp-session-id", "default".parse().unwrap());
+                response
+            }),
+        );
+        let gate = Gateway {
+            audit: None,
+            require_sandbox: false,
+            policy: PolicyEngine::from_yaml(
+                "version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]",
+            )
+            .unwrap(),
+            approval: Box::new(AutoDenyGate),
+            observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
+            failed_clients: Default::default(),
+            sessions: Default::default(),
+            otel: None,
+        };
+        let gate = Arc::new(gate);
+        let (url, server) = serve(upstream).await.unwrap();
+        let (url, proxy) = serve(router(url.parse().unwrap(), gate.clone()).unwrap())
+            .await
+            .unwrap();
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});
+        let denied = reqwest::Client::new()
+            .post(&url)
+            .json(&init)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_GATEWAY);
+        assert!(!gate.sessions.knows_session(Some("default"), None));
         proxy.abort();
         server.abort();
     }

@@ -829,6 +829,33 @@ fn degraded_sandbox_opt_in_prints_loud_warning() {
 }
 
 #[test]
+fn http_rejects_max_sessions_below_four() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy");
+    fs::write(&policy, "version: 1\ntools: []").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_wardgate"))
+        .args([
+            "run",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--upstream",
+            "http://127.0.0.1:9/mcp",
+            "--listen",
+            "127.0.0.1:0",
+            "--max-sessions",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--max-sessions must be at least 4"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn skill_lock_cli_refuses_missing_manifest() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

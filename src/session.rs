@@ -55,10 +55,8 @@ struct SessionMaps {
     pins: HashMap<Scope, PinnedTools>,
     seen: HashMap<Scope, Live>,
     /// Tombstones are removed only by session DELETE. They have no TTL.
-    /// Overflow and expiry both land here. Each client has a tombstone cap,
-    /// and the global table is capped too. When a tombstone cannot be stored,
-    /// `saturated` stays set until DELETE frees a slot, and unknown keys are
-    /// denied without being admitted as clean sessions.
+    /// Expiry lands here. When a tombstone cannot be stored, the live session
+    /// stays tainted in place and is not admitted again as a clean session.
     tombstones: HashSet<Scope>,
     tombstone_clients: HashMap<String, usize>,
     clients: HashMap<String, usize>,
@@ -76,6 +74,8 @@ pub struct Sessions {
     anonymous_share_percent: usize,
     clock_start: Instant,
     clock_offset: Mutex<Duration>,
+    #[cfg(test)]
+    tombstone_fail: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Sessions {
@@ -90,6 +90,8 @@ impl Default for Sessions {
             anonymous_share_percent: 25,
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            tombstone_fail: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -148,7 +150,14 @@ impl Sessions {
             anonymous_share_percent: 25,
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
+            tombstone_fail: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn fail_tombstones(&self) {
+        self.tombstone_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -206,14 +215,20 @@ impl Sessions {
             anonymous_share_percent: anonymous_share_percent.clamp(1, 100),
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
+            #[cfg(test)]
+            tombstone_fail: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn client_cap(&self, client: &str) -> usize {
         if client.is_empty() {
-            self.max_sessions
+            let share = self
+                .max_sessions
                 .saturating_mul(self.anonymous_share_percent)
-                / 100
+                / 100;
+            // At least one anonymous slot, and at least one slot left for an
+            // authenticated client.
+            share.max(1).min(self.max_sessions.saturating_sub(1))
         } else {
             self.max_per_client
         }
@@ -228,6 +243,7 @@ impl Sessions {
     fn expire_maps(&self, maps: &mut SessionMaps) {
         let now = self.now();
         let ttl = self.ttl;
+        let mut deferred = Vec::new();
         while let Some(Reverse((deadline, gen, key))) = maps.expiry.peek().cloned() {
             if deadline > now {
                 break;
@@ -239,12 +255,14 @@ impl Sessions {
             if live.gen != gen || now.duration_since(live.touched) < ttl {
                 continue;
             }
-            let touched = live.touched;
             if self.store_tombstone(maps, key.clone()) {
                 Self::drop_live(maps, &key);
             } else {
-                maps.expiry.push(Reverse((touched + ttl, gen, key)));
+                deferred.push(Reverse((deadline, gen, key)));
             }
+        }
+        for entry in deferred {
+            maps.expiry.push(entry);
         }
         if maps.expiry.len() > maps.seen.len().saturating_mul(2).saturating_add(16) {
             maps.expiry = maps
@@ -256,6 +274,13 @@ impl Sessions {
     }
 
     fn store_tombstone(&self, maps: &mut SessionMaps, key: Scope) -> bool {
+        #[cfg(test)]
+        if self
+            .tombstone_fail
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
         if maps.tombstones.contains(&key) {
             return true;
         }
@@ -1072,15 +1097,33 @@ mod tests {
     }
 
     #[test]
-    fn small_global_caps_still_admit_an_authenticated_client() {
-        let one = Sessions::with_limits(Duration::from_secs(30), 1, 256, 25);
-        assert!(!one.can_open(None));
-        assert!(!one.open_session(Some("anon"), None));
-        assert!(one.open_session(Some("auth"), Some("alpha")));
-        let two = Sessions::with_limits(Duration::from_secs(30), 2, 256, 25);
-        assert!(!two.open_session(Some("anon"), None));
-        assert!(two.open_session(Some("a"), Some("alpha")));
-        assert!(two.open_session(Some("b"), Some("beta")));
+    fn max_sessions_four_admits_one_anonymous_and_an_authenticated_client() {
+        let sessions = Sessions::with_limits(Duration::from_secs(30), 4, 256, 25);
+        assert!(sessions.open_session(Some("anon"), None));
+        assert!(!sessions.open_session(Some("anon2"), None));
+        assert!(sessions.open_session(Some("auth"), Some("alpha")));
+    }
+
+    #[test]
+    fn tombstone_failure_returns_and_releases_the_lock() {
+        let sessions =
+            std::sync::Arc::new(Sessions::with_limits(Duration::from_secs(1), 4, 256, 25));
+        assert!(sessions.open_session(Some("idle"), Some("alpha")));
+        sessions.mark_taint(Some("idle"), Some("alpha"), "rule");
+        sessions.fail_tombstones();
+        sessions.advance(Duration::from_secs(2));
+        let worker = sessions.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let denied = !worker.allow_session(Some("idle"), Some("alpha"));
+            let _ = tx.send(denied);
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expiry must return instead of spinning under the session lock"));
+        assert_eq!(sessions.live_len(), 1);
+        assert!(sessions.tainted(Some("idle"), Some("alpha"), "rule"));
+        assert!(!sessions.allow_session(Some("idle"), Some("alpha")));
     }
 
     #[test]

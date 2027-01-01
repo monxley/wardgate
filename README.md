@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.6.1-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.7.0-orange.svg)](#benchmarks)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardgate)
 
 **English** · [Русский](README.ru.md)
@@ -129,21 +129,17 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 `--auth-tokens-file` maps hashed or plaintext tokens to a `client_id` for multi-client HTTP deployments. Raw tokens are never logged. Reload a running gateway with `SIGHUP` after editing the policy file; an invalid file leaves the previous policy in place.
 
-## Live Demo (v0.4.1)
+## Live Demo (0.7.0)
 
-These screenshots were captured from the published `v0.4.1` release binary (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) against a local `stdio` MCP test server and real `skill-gate` 0.2.0. They remain the latest published-release captures. Secrets in the transcripts are synthetic; `AKIAIOSFODNN7EXAMPLE` is the official AWS documentation example key.
+These terminal captures are from `wardgate 0.7.0` on this tree, running the real demo against local `wardmem 0.6.1` and `skill-gate 0.5.0`. The workspace file contains only the synthetic placeholder `DEMO_API_KEY`. The sink port and audit hash change on each run.
 
-![Release checksums, skill-gate preflight findings, schema_version 2 baseline, and output_drift deny](docs/assets/v0.4.1-01-preflight-and-drift.png)
+![demo/run.sh with wardgate 0.7.0: skill-gate blocks the helper, the gateway redacts the synthetic dotenv key, denies the POST, and wardmem verifies the audit chain](docs/assets/v0.7.0-demo.png)
 
-Checksum verification, `wardgate --version` (`0.4.1`), `preflight` PASS (exit `0`) and BLOCK (exit `20`) with full JSON `findings` such as `SG-INJ-001`, a `schema_version: 2` baseline, and `output_drift` inspecting JSON inside `content[].text`: scalar `uptime_s: 3601` is allowed; extra key `evil_key` and a type change are denied with `-32001`.
+`./demo/run.sh` prints bundle versions, the `SG-EXF-001` BLOCK, the redacted read (`DEMO_API_KEY=[REDACTED:DEMO_KEY]`), the deny (`rule_id=no-exfil-after-dotenv`), and `wardmem verify`.
 
-![Default sandbox startup, absolute-path errors, and runtime blocks](docs/assets/v0.4.1-02-runtime-blocks.png)
+![demo/run.sh --control with wardgate 0.7.0: the same POST is allowed when session rules are absent](docs/assets/v0.7.0-demo-control.png)
 
-Default-on Linux sandbox startup (`sandbox active (landlock abi=6, seccomp=on)` without `--require-sandbox`), relative-path rejection with `must be an absolute path`, `tools/call` Unicode inspection (`tools_call_unicode`), response redaction (`[REDACTED:AWS]`, `[REDACTED:GITHUB]`) correlated to `"tool_name":"fs_read"`, session taint (`no-exfil-after-secret`), and a secret split across two `note_append` calls (`cross_call_secret`).
-
-![Unanchored verify refusal, checkpoint mismatch, successful verify, and audit summary](docs/assets/v0.4.1-03-audit-verify.png)
-
-Response audit events with originating `tool_name`, unanchored `wardgate verify --log tampered.jsonl` refusing the tamper check (exit `2`), `checkpoint mismatch` against a rewritten log (exit `2`), successful `verify` (`tree_size=... root=...`, exit `0`), and `wardgate audit summary`.
+`./demo/run.sh --control` repeats the read and POST without the session rule. The sink receives the redacted marker and the script prints `control ok`.
 
 ## Policy DX
 
@@ -217,7 +213,7 @@ wardgate validate-policy --policy policy.yaml
 
 See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. `path_allow`, `path_deny` and sandbox grants must be absolute paths (or a glob starting with `*`, such as `**/.env`). Relative paths such as `repo/README.md` are rejected. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. On Linux, enforce-mode wrap requires Landlock + seccomp and fails closed when those controls are unavailable. Pass `--allow-degraded-sandbox` only when a degraded child is acceptable; the opt-in is logged and counted in metrics. `--observe` keeps the previous warn-and-continue path.
 
-HTTP sessions are created only when the upstream returns `mcp-session-id` for a session-less `initialize`. The client must send that upstream id on later requests. An unknown or expired id returns HTTP 404 and `unknown mcp-session-id; re-initialize`. A 404 does not delete session state. A client that has reached its session cap cannot initialize: the gateway returns HTTP 503 until the client sends DELETE. The stdio session name `default` is not accepted over HTTP. A stateless upstream that never returns `mcp-session-id` cannot be used over HTTP; later requests fail closed with 404. If the upstream returns an id and wardgate cannot record it, the client sees that id once and later requests return 404. That is an availability failure, not a way to reuse a tainted session. Defaults: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. The anonymous cap is exactly that share of `--max-sessions`, and it is not raised to the per-client cap. Without auth, or with one shared bearer token, every caller is client `""` and shares one quota, so any user can saturate the others. Use `--auth-tokens-file` with a separate token per client.
+HTTP sessions are created only when the upstream returns `mcp-session-id` for a session-less `initialize`. The client must send that upstream id on later requests. An unknown or expired id returns HTTP 404 and `unknown mcp-session-id; re-initialize`. A 404 does not delete session state. A client that has reached its session cap cannot initialize: the gateway returns HTTP 503 until the client sends DELETE. The stdio session name `default` is not accepted over HTTP. A stateless upstream that never returns `mcp-session-id` cannot be used over HTTP; later requests fail closed with 404. If the upstream returns an id and wardgate cannot record it, the client sees that id once and later requests return 404. That is an availability failure, not a way to reuse a tainted session. Defaults: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. The anonymous cap is `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, and at least one global slot stays reserved for an authenticated client. `wardgate run` rejects `--max-sessions` below 4. If the upstream returns `mcp-session-id: default` on initialize, the gateway answers HTTP 502. Without auth, or with one shared bearer token, every caller is client `""` and shares one quota, so any user can saturate the others. Use `--auth-tokens-file` with a separate token per client.
 
 `tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON pin of tool `name`, `description` and `inputSchema` hashes. v0.2 description-only pins still load. `--quota-state` persists `max_calls` budgets and rate-limit buckets across restarts.
 
