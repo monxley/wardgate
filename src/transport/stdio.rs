@@ -64,6 +64,7 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
+    pipeline.session_opened_for(None, "default");
     pipeline.configure_child(&mut cmd)?;
     let mut child = cmd.spawn()?;
     let mut sink = child.stdin.take().unwrap();

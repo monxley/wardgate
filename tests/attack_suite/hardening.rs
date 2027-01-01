@@ -172,6 +172,7 @@ async fn observe_mode_logs_without_blocking() {
         sessions: Default::default(),
         otel: None,
     };
+    gate.sessions.open_session(Some("default"), None);
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
     assert!(matches!(
         process(&gate, call.to_string().as_bytes()).await,

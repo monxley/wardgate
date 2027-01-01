@@ -64,7 +64,6 @@ struct SessionMaps {
     clients: HashMap<String, usize>,
     expiry: BinaryHeap<Reverse<(Instant, u64, Scope)>>,
     gen: u64,
-    saturated: bool,
 }
 
 pub struct Sessions {
@@ -74,8 +73,7 @@ pub struct Sessions {
     ttl: Duration,
     max_sessions: usize,
     max_per_client: usize,
-    max_tombstones: usize,
-    max_tombstones_per_client: usize,
+    anonymous_share_percent: usize,
     clock_start: Instant,
     clock_offset: Mutex<Duration>,
 }
@@ -89,8 +87,7 @@ impl Default for Sessions {
             ttl: SESSION_TTL,
             max_sessions: MAX_SESSIONS,
             max_per_client: MAX_SESSIONS_PER_CLIENT,
-            max_tombstones: MAX_SESSIONS,
-            max_tombstones_per_client: MAX_SESSIONS_PER_CLIENT,
+            anonymous_share_percent: 25,
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
         }
@@ -148,11 +145,7 @@ impl Sessions {
             ttl,
             max_sessions,
             max_per_client,
-            max_tombstones: max_sessions,
-            // Tests use the global cap as the per-client cap so one client can
-            // still reproduce global saturation. Production keeps the tighter
-            // per-client cap above.
-            max_tombstones_per_client: max_sessions,
+            anonymous_share_percent: 25,
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
         }
@@ -194,6 +187,45 @@ impl Sessions {
         }
     }
 
+    pub fn with_limits(
+        ttl: Duration,
+        max_sessions: usize,
+        max_per_client: usize,
+        anonymous_share_percent: usize,
+    ) -> Self {
+        Self {
+            inflight: Mutex::default(),
+            maps: Mutex::default(),
+            shapes: Mutex::default(),
+            ttl,
+            max_sessions: max_sessions.max(1),
+            max_per_client: max_per_client.max(1),
+            anonymous_share_percent: anonymous_share_percent.clamp(1, 100),
+            clock_start: Instant::now(),
+            clock_offset: Mutex::new(Duration::ZERO),
+        }
+    }
+
+    fn client_cap(&self, client: &str) -> usize {
+        if client.is_empty() {
+            self.max_per_client
+                .min(
+                    self.max_sessions
+                        .saturating_mul(self.anonymous_share_percent)
+                        / 100,
+                )
+                .max(1)
+        } else {
+            self.max_per_client
+        }
+    }
+
+    fn client_used(maps: &SessionMaps, client: &str) -> usize {
+        let live = maps.clients.get(client).copied().unwrap_or(0);
+        let dead = maps.tombstone_clients.get(client).copied().unwrap_or(0);
+        live + dead
+    }
+
     fn expire_maps(&self, maps: &mut SessionMaps) {
         let now = self.now();
         let ttl = self.ttl;
@@ -208,15 +240,13 @@ impl Sessions {
             if live.gen != gen || now.duration_since(live.touched) < ttl {
                 continue;
             }
-            if !self.can_tombstone(maps, &key) {
-                // Keep the live entry, including its taint, until a tombstone
-                // slot exists. Dropping it here would admit the same id clean.
-                maps.saturated = true;
-                maps.expiry.push(Reverse((now + ttl, gen, key.clone())));
-                continue;
-            }
+            let touched = live.touched;
             Self::drop_live(maps, &key);
-            self.store_tombstone(maps, key);
+            if !self.store_tombstone(maps, key.clone()) {
+                maps.seen.insert(key.clone(), Live { touched, gen });
+                *maps.clients.entry(key.0.clone()).or_insert(0) += 1;
+                maps.expiry.push(Reverse((now + ttl, gen, key)));
+            }
         }
         if maps.expiry.len() > maps.seen.len().saturating_mul(2).saturating_add(16) {
             maps.expiry = maps
@@ -227,24 +257,16 @@ impl Sessions {
         }
     }
 
-    fn can_tombstone(&self, maps: &SessionMaps, key: &Scope) -> bool {
-        if maps.tombstones.contains(key) {
+    fn store_tombstone(&self, maps: &mut SessionMaps, key: Scope) -> bool {
+        if maps.tombstones.contains(&key) {
             return true;
         }
-        let client_count = maps.tombstone_clients.get(&key.0).copied().unwrap_or(0);
-        maps.tombstones.len() < self.max_tombstones && client_count < self.max_tombstones_per_client
-    }
-
-    fn store_tombstone(&self, maps: &mut SessionMaps, key: Scope) {
-        if maps.tombstones.contains(&key) {
-            return;
-        }
-        if !self.can_tombstone(maps, &key) {
-            maps.saturated = true;
-            return;
+        if maps.tombstones.len() >= self.max_sessions {
+            return false;
         }
         maps.tombstones.insert(key.clone());
         *maps.tombstone_clients.entry(key.0).or_insert(0) += 1;
+        true
     }
 
     fn drop_live(maps: &mut SessionMaps, key: &Scope) {
@@ -273,50 +295,82 @@ impl Sessions {
         maps.expiry.push(Reverse((now + ttl, gen, key.clone())));
     }
 
-    /// Admit a live session, or refuse it. A tombstoned key is never admitted
-    /// again. While `saturated` is set, unknown keys are denied and no new
-    /// session is admitted until DELETE frees a tombstone slot.
-    fn admit(&self, maps: &mut SessionMaps, key: &Scope) -> bool {
+    fn live_session(&self, maps: &mut SessionMaps, key: &Scope) -> bool {
         self.expire_maps(maps);
         if maps.tombstones.contains(key) {
             return false;
         }
         let now = self.now();
-        if let Some(live) = maps.seen.get(key) {
-            if now.duration_since(live.touched) >= self.ttl {
-                return false;
-            }
-            Self::refresh(maps, key, now, self.ttl);
-            return true;
-        }
-        if maps.saturated {
+        let Some(live) = maps.seen.get(key) else {
+            return false;
+        };
+        if now.duration_since(live.touched) >= self.ttl {
             return false;
         }
-        let client_count = maps.clients.get(&key.0).copied().unwrap_or(0);
-        if maps.seen.len() >= self.max_sessions || client_count >= self.max_per_client {
-            self.store_tombstone(maps, key.clone());
+        Self::refresh(maps, key, now, self.ttl);
+        true
+    }
+
+    /// Create a session only when the upstream opens it. Unknown ids are never
+    /// inserted here.
+    pub fn open_session(&self, session: Option<&str>, client_id: Option<&str>) -> bool {
+        let key = scope_key(client_id, session);
+        let Ok(mut maps) = self.maps.lock() else {
+            return false;
+        };
+        self.expire_maps(&mut maps);
+        if maps.tombstones.contains(&key) {
             return false;
         }
+        if maps.seen.contains_key(&key) {
+            return self.live_session(&mut maps, &key);
+        }
+        if !self.can_open_locked(&maps, &key.0) {
+            return false;
+        }
+        let now = self.now();
         maps.gen = maps.gen.saturating_add(1);
         let gen = maps.gen;
         maps.seen.insert(key.clone(), Live { touched: now, gen });
         *maps.clients.entry(key.0.clone()).or_insert(0) += 1;
-        maps.expiry
-            .push(Reverse((now + self.ttl, gen, key.clone())));
+        maps.expiry.push(Reverse((now + self.ttl, gen, key)));
         true
     }
 
-    pub fn saturated(&self) -> bool {
-        self.maps.lock().map(|maps| maps.saturated).unwrap_or(true)
+    fn can_open_locked(&self, maps: &SessionMaps, client: &str) -> bool {
+        let global = maps.seen.len() + maps.tombstones.len();
+        global < self.max_sessions && Self::client_used(maps, client) < self.client_cap(client)
     }
 
-    /// True when this session may proceed. False means deny the call.
+    /// True when this client may start a new initialize. Saturation denies only
+    /// that initialize; it does not create session state.
+    pub fn can_open(&self, client_id: Option<&str>) -> bool {
+        let client = client_key(client_id);
+        match self.maps.lock() {
+            Ok(mut maps) => {
+                self.expire_maps(&mut maps);
+                self.can_open_locked(&maps, client)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// True when this already-opened session may proceed. Unknown ids are denied
+    /// and create no state.
     pub fn allow_session(&self, session: Option<&str>, client_id: Option<&str>) -> bool {
         let key = scope_key(client_id, session);
         match self.maps.lock() {
-            Ok(mut maps) => self.admit(&mut maps, &key),
+            Ok(mut maps) => self.live_session(&mut maps, &key),
             Err(_) => false,
         }
+    }
+
+    pub fn knows_session(&self, session: Option<&str>, client_id: Option<&str>) -> bool {
+        let key = scope_key(client_id, session);
+        self.maps
+            .lock()
+            .map(|maps| maps.seen.contains_key(&key) || maps.tombstones.contains(&key))
+            .unwrap_or(false)
     }
 
     pub fn remember(&self, session: Option<&str>, client_id: Option<&str>, id: &Value, tool: &str) {
@@ -384,7 +438,9 @@ impl Sessions {
             .unwrap_or_default()
     }
 
-    pub fn close(&self, session: Option<&str>, client_id: Option<&str>) {
+    /// Remove this caller's session. Returns false when the id is unknown for
+    /// that client, including a foreign or never-issued id.
+    pub fn close(&self, session: Option<&str>, client_id: Option<&str>) -> bool {
         let key = scope_key(client_id, session);
         if let Ok(mut map) = self.inflight.lock() {
             map.retain(|(c, s, _), _| !(c == &key.0 && s == &key.1));
@@ -395,7 +451,8 @@ impl Sessions {
             maps.labels.remove(&key);
             maps.values.remove(&key);
             maps.pins.remove(&key);
-            if maps.seen.remove(&key).is_some() {
+            let removed_live = maps.seen.remove(&key).is_some();
+            if removed_live {
                 if let Some(count) = maps.clients.get_mut(&key.0) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -403,7 +460,8 @@ impl Sessions {
                     }
                 }
             }
-            if maps.tombstones.remove(&key) {
+            let removed_tombstone = maps.tombstones.remove(&key);
+            if removed_tombstone {
                 if let Some(count) = maps.tombstone_clients.get_mut(&key.0) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -411,9 +469,9 @@ impl Sessions {
                     }
                 }
             }
-            if maps.saturated && maps.tombstones.len() < self.max_tombstones {
-                maps.saturated = false;
-            }
+            removed_live || removed_tombstone
+        } else {
+            false
         }
     }
 
@@ -422,7 +480,7 @@ impl Sessions {
         let Ok(mut maps) = self.maps.lock() else {
             return;
         };
-        if !self.admit(&mut maps, &key) {
+        if !self.live_session(&mut maps, &key) {
             return;
         }
         let current = maps.labels.entry(key).or_default();
@@ -434,9 +492,7 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if maps.tombstones.contains(&key)
-                    || (maps.saturated && !maps.seen.contains_key(&key))
-                {
+                if maps.tombstones.contains(&key) || !maps.seen.contains_key(&key) {
                     return Self::secret_untrusted();
                 }
                 if maps.seen.contains_key(&key) {
@@ -457,7 +513,7 @@ impl Sessions {
         let Ok(mut maps) = self.maps.lock() else {
             return;
         };
-        if !self.admit(&mut maps, &key) {
+        if !self.live_session(&mut maps, &key) {
             return;
         }
         let ring = maps.values.entry(key).or_default();
@@ -481,9 +537,7 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if maps.tombstones.contains(&key)
-                    || (maps.saturated && !maps.seen.contains_key(&key))
-                {
+                if maps.tombstones.contains(&key) {
                     return true;
                 }
                 maps.values
@@ -498,7 +552,7 @@ impl Sessions {
     pub fn store_pin(&self, session: Option<&str>, client_id: Option<&str>, pin: PinnedTools) {
         let key = scope_key(client_id, session);
         if let Ok(mut maps) = self.maps.lock() {
-            if self.admit(&mut maps, &key) {
+            if self.live_session(&mut maps, &key) {
                 maps.pins.insert(key, pin);
             }
         }
@@ -530,7 +584,7 @@ impl Sessions {
         let Ok(mut maps) = self.maps.lock() else {
             return;
         };
-        if !self.admit(&mut maps, &key) {
+        if !self.live_session(&mut maps, &key) {
             return;
         }
         let labels = maps.taint.entry(key).or_default();
@@ -544,9 +598,7 @@ impl Sessions {
         match self.maps.lock() {
             Ok(mut maps) => {
                 self.expire_maps(&mut maps);
-                if maps.tombstones.contains(&key)
-                    || (maps.saturated && !maps.seen.contains_key(&key))
-                {
+                if maps.tombstones.contains(&key) {
                     return true;
                 }
                 maps.taint
@@ -587,7 +639,7 @@ impl Sessions {
     fn push(&self, session: Option<&str>, client_id: Option<&str>, text: &str, request: bool) {
         let key = scope_key(client_id, session);
         if let Ok(mut maps) = self.maps.lock() {
-            if !self.admit(&mut maps, &key) {
+            if !self.live_session(&mut maps, &key) {
                 return;
             }
             let window = maps.windows.entry(key).or_default();
@@ -802,11 +854,14 @@ mod tests {
     #[test]
     fn flood_from_one_client_does_not_taint_another() {
         let sessions = Sessions::for_test(Duration::from_secs(60), 16, 2);
+        assert!(sessions.open_session(Some("keep"), Some("beta")));
         sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
-        for i in 0..8 {
+        for i in 0..2 {
+            assert!(sessions.open_session(Some(&format!("a{i}")), Some("alpha")));
             sessions.mark_taint(Some(&format!("a{i}")), Some("alpha"), "alpha-rule");
         }
-        assert!(sessions.tainted(Some("a7"), Some("alpha"), "alpha-rule"));
+        assert!(!sessions.open_session(Some("a7"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("a7"), Some("alpha")));
         assert!(!sessions.tainted(Some("keep"), Some("beta"), "alpha-rule"));
         assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
     }
@@ -814,11 +869,14 @@ mod tests {
     #[test]
     fn overflow_taints_only_the_new_key() {
         let sessions = Sessions::for_test(Duration::from_secs(60), 8, 2);
+        assert!(sessions.open_session(Some("a1"), Some("alpha")));
+        assert!(sessions.open_session(Some("a2"), Some("alpha")));
         sessions.mark_taint(Some("a1"), Some("alpha"), "rule");
         sessions.mark_taint(Some("a2"), Some("alpha"), "rule");
-        sessions.mark_taint(Some("a3"), Some("alpha"), "rule");
-        assert!(sessions.tainted(Some("a3"), Some("alpha"), "rule"));
+        assert!(!sessions.open_session(Some("a3"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("a3"), Some("alpha")));
         assert!(sessions.tainted(Some("a1"), Some("alpha"), "rule"));
+        assert!(sessions.open_session(Some("b1"), Some("beta")));
         sessions.mark_taint(Some("b1"), Some("beta"), "other");
         assert!(sessions.tainted(Some("b1"), Some("beta"), "other"));
         assert!(!sessions.tainted(Some("b1"), Some("beta"), "rule"));
@@ -828,25 +886,27 @@ mod tests {
     #[test]
     fn ttl_releases_a_slot_without_touching_other_clients() {
         let sessions = Sessions::for_test(Duration::from_millis(30), 8, 1);
+        assert!(sessions.open_session(Some("keep"), Some("beta")));
+        assert!(sessions.open_session(Some("old"), Some("alpha")));
         sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
         sessions.mark_taint(Some("old"), Some("alpha"), "alpha-rule");
-        assert!(!sessions.allow_session(Some("new"), Some("alpha")));
+        assert!(!sessions.open_session(Some("new"), Some("alpha")));
         sessions.advance(Duration::from_millis(40));
         sessions.mark_taint(Some("keep"), Some("beta"), "beta-rule");
-        assert!(sessions.allow_session(Some("fresh"), Some("alpha")));
-        assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
         assert!(!sessions.allow_session(Some("old"), Some("alpha")));
         assert!(sessions.tainted(Some("old"), Some("alpha"), "alpha-rule"));
+        assert!(sessions.close(Some("old"), Some("alpha")));
+        assert!(sessions.open_session(Some("fresh"), Some("alpha")));
+        assert!(sessions.tainted(Some("keep"), Some("beta"), "beta-rule"));
     }
 
     #[test]
     fn overflow_then_free_capacity_still_denies_egress() {
         let sessions = Sessions::for_test(Duration::from_secs(60), 8, 1);
-        assert!(sessions.allow_session(Some("live"), Some("alpha")));
-        assert!(!sessions.allow_session(Some("overflowed"), Some("alpha")));
+        assert!(sessions.open_session(Some("live"), Some("alpha")));
+        assert!(!sessions.open_session(Some("overflowed"), Some("alpha")));
         sessions.close(Some("live"), Some("alpha"));
         assert!(!sessions.allow_session(Some("overflowed"), Some("alpha")));
-        assert!(sessions.tainted(Some("overflowed"), Some("alpha"), "no-exfil-after-dotenv"));
         assert_eq!(
             sessions
                 .label(Some("overflowed"), Some("alpha"))
@@ -858,13 +918,14 @@ mod tests {
     #[test]
     fn ttl_expiry_keeps_taint_until_delete() {
         let sessions = Sessions::for_test(Duration::from_secs(30), 8, 4);
+        assert!(sessions.open_session(Some("secret"), Some("alpha")));
         sessions.mark_taint(Some("secret"), Some("alpha"), "no-exfil-after-dotenv");
         sessions.advance(Duration::from_secs(31));
         assert!(!sessions.allow_session(Some("secret"), Some("alpha")));
         assert!(sessions.tainted(Some("secret"), Some("alpha"), "no-exfil-after-dotenv"));
         sessions.close(Some("secret"), Some("alpha"));
         assert_eq!(sessions.tombstone_len(), 0);
-        assert!(sessions.allow_session(Some("secret"), Some("alpha")));
+        assert!(sessions.open_session(Some("secret"), Some("alpha")));
         assert!(!sessions.tainted(Some("secret"), Some("alpha"), "no-exfil-after-dotenv"));
     }
 
@@ -875,18 +936,18 @@ mod tests {
             let id = format!("id{i}");
             let _ = sessions.allow_session(Some(&id), Some("alpha"));
         }
-        assert!(sessions.live_len() <= 4);
-        assert!(sessions.tombstone_len() <= 4);
+        assert_eq!(sessions.live_len(), 0);
+        assert_eq!(sessions.tombstone_len(), 0);
     }
 
     #[test]
     fn poc_tainted_session_survives_full_tombstones_and_ttl() {
         let sessions = Sessions::for_test(Duration::from_secs(30), 4, 4);
+        assert!(sessions.open_session(Some("secret"), Some("alpha")));
         sessions.mark_taint(Some("secret"), Some("alpha"), "no-exfil-after-dotenv");
         for i in 0..12 {
-            let _ = sessions.allow_session(Some(&format!("flood{i}")), Some("alpha"));
+            let _ = sessions.open_session(Some(&format!("flood{i}")), Some("alpha"));
         }
-        assert_eq!(sessions.tombstone_len(), 4);
         sessions.advance(Duration::from_secs(31));
         assert!(!sessions.allow_session(Some("secret"), Some("alpha")));
         assert!(sessions.tainted(Some("secret"), Some("alpha"), "no-exfil-after-dotenv"));
@@ -896,13 +957,10 @@ mod tests {
     fn poc_overflow_with_full_tombstones_stays_denied_after_delete() {
         let sessions = Sessions::for_test(Duration::from_secs(60), 4, 4);
         for i in 0..4 {
-            assert!(sessions.allow_session(Some(&format!("live{i}")), Some("alpha")));
+            assert!(sessions.open_session(Some(&format!("live{i}")), Some("alpha")));
         }
-        for i in 0..4 {
-            assert!(!sessions.allow_session(Some(&format!("tomb{i}")), Some("alpha")));
-        }
-        assert_eq!(sessions.tombstone_len(), 4);
-        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        assert!(!sessions.can_open(Some("alpha")));
+        assert!(!sessions.open_session(Some("victim"), Some("alpha")));
         sessions.close(Some("live0"), Some("alpha"));
         sessions.close(Some("live1"), Some("alpha"));
         assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
@@ -918,10 +976,10 @@ mod tests {
     fn twenty_idle_sessions_all_expire_into_tombstones() {
         let sessions = Sessions::for_test(Duration::from_secs(30), 32, 32);
         for i in 0..20 {
-            assert!(sessions.allow_session(Some(&format!("idle{i}")), Some("alpha")));
+            assert!(sessions.open_session(Some(&format!("idle{i}")), Some("alpha")));
         }
         sessions.advance(Duration::from_secs(31));
-        assert!(sessions.allow_session(Some("probe"), Some("beta")));
+        assert!(sessions.open_session(Some("probe"), Some("beta")));
         assert_eq!(sessions.live_len(), 1);
         assert_eq!(sessions.tombstone_len(), 20);
         for i in 0..20 {
@@ -932,13 +990,103 @@ mod tests {
     #[test]
     fn session_delete_clears_the_tombstone() {
         let sessions = Sessions::for_test(Duration::from_secs(60), 4, 1);
-        assert!(sessions.allow_session(Some("one"), Some("alpha")));
-        assert!(!sessions.allow_session(Some("two"), Some("alpha")));
+        assert!(sessions.open_session(Some("one"), Some("alpha")));
+        assert!(!sessions.open_session(Some("two"), Some("alpha")));
+        assert!(!sessions.close(Some("two"), Some("alpha")));
+        assert!(sessions.close(Some("one"), Some("alpha")));
+        assert!(sessions.open_session(Some("two"), Some("alpha")));
+    }
+
+    #[test]
+    fn unknown_id_stays_denied_after_any_delete() {
+        let sessions = Sessions::default();
+        assert!(sessions.open_session(Some("live0"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        assert!(sessions.close(Some("live0"), Some("alpha")));
+        assert!(!sessions.close(Some("never-existed"), Some("alpha")));
+        assert!(!sessions.close(Some("never-existed"), Some("alpha")));
+        assert!(!sessions.close(Some("live0"), Some("beta")));
+        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        assert_eq!(
+            sessions
+                .label(Some("victim"), Some("alpha"))
+                .confidentiality,
+            crate::ifc::Confidentiality::Secret
+        );
+    }
+
+    #[test]
+    fn saturated_client_cannot_initialize_while_another_can() {
+        let sessions = Sessions::default();
+        for i in 0..256 {
+            assert!(sessions.open_session(Some(&format!("a{i}")), Some("alpha")));
+        }
+        assert!(!sessions.can_open(Some("alpha")));
+        assert!(sessions.can_open(Some("beta")));
+        assert!(sessions.open_session(Some("b0"), Some("beta")));
+    }
+
+    #[test]
+    fn delete_of_foreign_or_missing_id_changes_nothing() {
+        let sessions = Sessions::default();
+        assert!(sessions.open_session(Some("keep"), Some("alpha")));
+        sessions.mark_taint(Some("keep"), Some("alpha"), "rule");
+        assert!(!sessions.close(Some("keep"), Some("beta")));
+        assert!(!sessions.close(Some("missing"), Some("alpha")));
+        assert!(sessions.allow_session(Some("keep"), Some("alpha")));
+        assert!(sessions.tainted(Some("keep"), Some("alpha"), "rule"));
+    }
+
+    #[test]
+    fn reviewer_poc_victim_stays_denied_after_delete() {
+        let sessions = Sessions::default();
+        assert!(sessions.open_session(Some("live0"), Some("alpha")));
+        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        sessions.close(Some("live0"), Some("alpha"));
+        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        sessions.close(Some("never-existed"), Some("alpha"));
+        assert!(!sessions.allow_session(Some("victim"), Some("alpha")));
+        assert_eq!(
+            sessions
+                .label(Some("victim"), Some("alpha"))
+                .confidentiality,
+            crate::ifc::Confidentiality::Secret
+        );
+    }
+
+    #[test]
+    fn anonymous_client_is_capped_at_a_quarter_of_the_global_table() {
+        let sessions = Sessions::default();
+        for i in 0..256 {
+            assert!(sessions.open_session(Some(&format!("n{i}")), None));
+        }
+        assert!(!sessions.can_open(None));
+        assert!(!sessions.open_session(Some("overflow"), None));
+        assert!(sessions.can_open(Some("alpha")));
+        assert!(sessions.open_session(Some("a0"), Some("alpha")));
+        assert!(sessions.live_len() <= 1024);
+    }
+
+    #[test]
+    fn ttl_becomes_a_tombstone_and_stays_denied_without_room() {
+        let sessions = Sessions::default();
+        assert!(sessions.open_session(Some("idle"), Some("alpha")));
+        sessions.mark_taint(Some("idle"), Some("alpha"), "rule");
+        sessions.advance(Duration::from_secs(1801));
+        assert!(!sessions.allow_session(Some("idle"), Some("alpha")));
+        assert!(sessions.tainted(Some("idle"), Some("alpha"), "rule"));
         assert_eq!(sessions.tombstone_len(), 1);
-        sessions.close(Some("two"), Some("alpha"));
+    }
+
+    #[test]
+    fn million_random_ids_without_initialize_create_no_state() {
+        let sessions = Sessions::default();
+        for i in 0..1_000_000 {
+            let id = format!("r{i}");
+            assert!(!sessions.allow_session(Some(&id), Some("alpha")));
+        }
+        assert_eq!(sessions.live_len(), 0);
         assert_eq!(sessions.tombstone_len(), 0);
-        sessions.close(Some("one"), Some("alpha"));
-        assert!(sessions.allow_session(Some("two"), Some("alpha")));
     }
 
     #[test]

@@ -403,6 +403,18 @@ struct Options {
     approval_timeout_secs: u64,
     #[arg(long)]
     observe: bool,
+    /// Idle session lifetime in seconds. Expiry tombstones the session until DELETE.
+    #[arg(long, default_value_t = 1800)]
+    session_ttl_secs: u64,
+    /// Global live-plus-tombstone session cap.
+    #[arg(long, default_value_t = 4096)]
+    max_sessions: usize,
+    /// Per authenticated client live-plus-tombstone cap.
+    #[arg(long, default_value_t = 256)]
+    max_sessions_per_client: usize,
+    /// Percent of the global cap reserved away from the anonymous client.
+    #[arg(long, default_value_t = 25)]
+    anonymous_session_share: usize,
     #[arg(long)]
     quota_state: Option<PathBuf>,
     #[arg(long = "witness")]
@@ -541,6 +553,13 @@ impl Options {
             log.enable_receipts(dir, key)?;
         }
         let mut gateway = Gateway::new(policy, approval, audit, self.observe);
+        gateway.sessions = wardgate::session::Sessions::with_limits(
+            Duration::from_secs(self.session_ttl_secs.max(1)),
+            self.max_sessions,
+            self.max_sessions_per_client,
+            self.anonymous_session_share,
+        );
+        gateway.sessions.open_session(Some("default"), None);
         gateway.policy_path = Some(self.policy.clone());
         if gateway.policy.defaults().require_skill_lock {
             anyhow::ensure!(

@@ -9,6 +9,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::StreamExt;
+use serde_json::json;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::Arc,
@@ -16,6 +17,36 @@ use std::{
 };
 use url::Url;
 use zeroize::Zeroizing;
+
+fn session_missing() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32001,
+                "message": "unknown mcp-session-id; re-initialize"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn session_saturated() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32001,
+                "message": "session capacity reached; DELETE an existing session and re-initialize"
+            }
+        })),
+    )
+        .into_response()
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -392,6 +423,19 @@ where
     };
     let delete = parts.method == Method::DELETE;
     let post = parts.method == Method::POST;
+    if let Some(id) = session.as_deref() {
+        let known = if delete {
+            state.pipeline.session_known(client_id, id)
+        } else {
+            state.pipeline.session_is_live(client_id, id)
+        };
+        if !known {
+            state.pipeline.session_closed_for(client_id, id);
+            return Ok(session_missing());
+        }
+    } else if delete {
+        return Ok(session_missing());
+    }
     let mut outgoing = state
         .client
         .request(parts.method, url)
@@ -400,6 +444,24 @@ where
         let bytes = to_bytes(body, 16 * 1024 * 1024)
             .await
             .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if session.is_none() {
+            let initialize = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("method")
+                        .and_then(|m| m.as_str())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("initialize");
+            if !initialize {
+                return Ok(session_missing());
+            }
+            if !state.pipeline.can_open_session(client_id) {
+                return Ok(session_saturated());
+            }
+        }
         match process_as(
             state.pipeline.as_ref(),
             &bytes,
@@ -594,12 +656,8 @@ mod tests {
         assert_eq!(stream.text().await.unwrap(), "data: hello\n\n");
         let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
         let post = |v: &Value| client.post(&url).json(v).send();
-        let dropped = post(&call).await.unwrap().json::<Value>().await.unwrap();
-        assert_eq!(dropped["error"]["code"], -32001);
-        call["id"] = json!("abc");
-        let denied = post(&call).await.unwrap().json::<Value>().await.unwrap();
-        assert_eq!(denied["id"], "abc");
-        assert_eq!(denied["error"]["code"], -32001);
+        let missing = post(&call).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         call["method"] = json!("initialize");
         assert_eq!(
             post(&call).await.unwrap().json::<Value>().await.unwrap(),
@@ -637,15 +695,8 @@ mod tests {
             )
         };
         let mut call = json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"x"}});
-        let denied = post(&call).await.unwrap().into_body();
-        let denied: Value =
-            serde_json::from_slice(&to_bytes(denied, LIMIT).await.unwrap()).unwrap();
-        assert_eq!(denied["error"]["code"], -32001);
-        call["id"] = json!("abc");
-        let body = post(&call).await.unwrap().into_body();
-        let reply: Value = serde_json::from_slice(&to_bytes(body, LIMIT).await.unwrap()).unwrap();
-        assert_eq!(reply["id"], "abc");
-        assert_eq!(reply["error"]["code"], -32001);
+        let missing = post(&call).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         call["method"] = json!("initialize");
         let body = post(&call).await.unwrap().into_body();
         assert_eq!(

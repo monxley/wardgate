@@ -13,7 +13,7 @@ use wardgate::{
 };
 
 fn gate(yaml: &str) -> Gateway {
-    Gateway {
+    let gate = Gateway {
         policy: PolicyEngine::from_yaml(yaml).unwrap(),
         approval: Box::new(AutoDenyGate),
         require_sandbox: false,
@@ -25,7 +25,9 @@ fn gate(yaml: &str) -> Gateway {
         failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
-    }
+    };
+    gate.sessions.open_session(Some("default"), None);
+    gate
 }
 
 fn audited(yaml: &str) -> (Gateway, tempfile::TempDir, std::path::PathBuf) {
@@ -41,6 +43,7 @@ async fn response_redaction_correlates_tool_name() {
     let (gateway, _tmp, log) = audited(
         "version: 1\ndefaults: {action: allow, redact_secrets_in_responses: true}\ntools: [{name: echo, action: allow}]",
     );
+    gateway.sessions.open_session(Some("sess-a"), None);
     let call = json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}});
     assert!(matches!(
         process_in(&gateway, call.to_string().as_bytes(), Some("sess-a")).await,
@@ -82,6 +85,8 @@ async fn http_and_sse_sessions_correlate_independently() {
     let gateway = gate(
         "version: 1\ndefaults: {action: allow, redact_secrets_in_responses: true}\ntools: [{name: echo, action: allow}]",
     );
+    gateway.sessions.open_session(Some("http-1"), Some("alpha"));
+    gateway.sessions.open_session(Some("sse-1"), Some("alpha"));
     let call = json!({"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{"name":"echo","arguments":{}}});
     process_as(
         &gateway,
@@ -164,6 +169,7 @@ async fn output_drift_block_replaces_response() {
     let gateway = gate(
         "version: 1\ndefaults: {action: allow, output_drift: block}\ntools: [{name: echo, action: allow}]",
     );
+    gateway.sessions.open_session(Some("s"), None);
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
     process_in(&gateway, call.to_string().as_bytes(), Some("s")).await;
     let first = gateway
@@ -242,6 +248,7 @@ tools:
   - {name: http_fetch, action: allow}
 "#,
     );
+    gateway.sessions.open_session(Some("taint"), None);
     let read = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fs_read","arguments":{"path":"/srv/.env"}}});
     assert!(matches!(
         process_in(&gateway, read.to_string().as_bytes(), Some("taint")).await,
@@ -253,6 +260,11 @@ tools:
         Disposition::Reply(v) if v["error"]["code"] == -32001
     ));
     gateway.session_closed("taint");
+    assert!(matches!(
+        process_in(&gateway, fetch.to_string().as_bytes(), Some("taint")).await,
+        Disposition::Reply(_)
+    ));
+    gateway.sessions.open_session(Some("taint"), None);
     assert!(matches!(
         process_in(&gateway, fetch.to_string().as_bytes(), Some("taint")).await,
         Disposition::Forward(_)
@@ -277,6 +289,7 @@ tools:
   - {name: http_fetch, action: allow}
 "#,
     );
+    gateway.sessions.open_session(Some("sec"), None);
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
     process_in(&gateway, call.to_string().as_bytes(), Some("sec")).await;
     gateway
@@ -298,6 +311,7 @@ async fn cross_call_split_secret_is_denied() {
     let gateway = gate(
         "version: 1\ndefaults: {action: allow, cross_call_scan: true}\ntools: [{name: echo, action: allow}]",
     );
+    gateway.sessions.open_session(Some("split"), None);
     let first = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"AKIAABCD"}}});
     assert!(matches!(
         process_in(&gateway, first.to_string().as_bytes(), Some("split")).await,

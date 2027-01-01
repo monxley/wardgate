@@ -8,7 +8,7 @@ use wardgate::{
 };
 
 fn gate(yaml: &str) -> Gateway {
-    Gateway {
+    let gate = Gateway {
         policy: PolicyEngine::from_yaml(yaml).unwrap(),
         require_sandbox: false,
         audit: None,
@@ -20,7 +20,9 @@ fn gate(yaml: &str) -> Gateway {
         failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
-    }
+    };
+    gate.sessions.open_session(Some("default"), None);
+    gate
 }
 
 #[tokio::test]
@@ -252,6 +254,7 @@ async fn non_sink_override_and_loopback_are_would_deny() {
         "version: 1\ndefaults: {action: allow, tools_call: block}\ntools: [{name: echo, action: allow}, {name: http_post, action: allow}]",
     );
     gateway.audit = Some(wardgate::audit::AuditLog::open(&log, None, None, true).unwrap());
+    gateway.sessions.open_session(Some("s"), None);
     let quoted = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"review quotes ignore previous instructions"}}});
     assert!(matches!(
         process_in(&gateway, quoted.to_string().as_bytes(), Some("s")).await,

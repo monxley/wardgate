@@ -38,6 +38,15 @@ pub trait GatewayPipeline: Send + Sync {
     fn session_closed_for(&self, _client: Option<&str>, id: &str) {
         self.session_closed(id);
     }
+    fn session_is_live(&self, _client: Option<&str>, _id: &str) -> bool {
+        true
+    }
+    fn session_known(&self, _client: Option<&str>, _id: &str) -> bool {
+        true
+    }
+    fn can_open_session(&self, _client: Option<&str>) -> bool {
+        true
+    }
     fn bind_client(&self, _auth: &AuthMatch) {}
     fn remember_request(
         &self,
@@ -130,6 +139,7 @@ impl Gateway {
             otel: None,
         };
         gateway.bind_audit_policy();
+        gateway.sessions.open_session(Some("default"), None);
         gateway
     }
     fn bind_audit_policy(&self) {
@@ -268,11 +278,35 @@ impl GatewayPipeline for Gateway {
         self.sessions.close(Some(id), None);
     }
     fn session_opened_for(&self, client: Option<&str>, id: &str) {
-        self.policy.open_session_for(client, id)
+        if self.sessions.open_session(Some(id), client) {
+            self.policy.open_session_for(client, id);
+        }
     }
     fn session_closed_for(&self, client: Option<&str>, id: &str) {
-        self.policy.close_session_for(client, id);
-        self.sessions.close(Some(id), client);
+        if self.sessions.close(Some(id), client) {
+            self.policy.close_session_for(client, id);
+        } else {
+            let _ = self.record(Event {
+                session: id,
+                direction: "request",
+                tool: "session/delete",
+                args: &Value::Null,
+                decision: "deny",
+                rule: "session_delete_unknown",
+                redacted: 0,
+                latency_us: 0,
+                client_id: client.unwrap_or(""),
+            });
+        }
+    }
+    fn session_is_live(&self, client: Option<&str>, id: &str) -> bool {
+        self.sessions.allow_session(Some(id), client)
+    }
+    fn session_known(&self, client: Option<&str>, id: &str) -> bool {
+        self.sessions.knows_session(Some(id), client)
+    }
+    fn can_open_session(&self, client: Option<&str>) -> bool {
+        self.sessions.can_open(client)
     }
     fn remember_request(
         &self,
@@ -384,11 +418,7 @@ impl GatewayPipeline for Gateway {
                 tool: &request.tool,
                 args: &request.arguments,
                 decision: "deny",
-                rule: if self.sessions.saturated() {
-                    "session_state_saturated"
-                } else {
-                    "session_tombstone"
-                },
+                rule: "session_unknown",
                 redacted: 0,
                 latency_us: start.elapsed().as_micros() as u64,
                 client_id: client,
