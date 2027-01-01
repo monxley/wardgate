@@ -36,8 +36,6 @@ sandbox still applied (Landlock ABI 6, seccomp on).
 Corpus: 208 cases (100 benign, 100 malicious, 8 unscored setup). Every
 secret-shaped value is a FAKE fixture.
 
-| Metric | Value |
-| --- | --- |
 Before the contextual detector change, the same 100/100 corpus scored
 FPR 0.10 (10/100, Wilson 95% CI 0.055–0.174) and FNR 0.00 (0/100, Wilson
 95% CI 0.000–0.037). Those false positives were quoted override phrases
@@ -71,8 +69,10 @@ FNR 0/100 is a lower-bound estimate on a synthetic corpus written by the
 same team that wrote the detectors. It is not a generalization to unseen
 attacks, encoded payloads, or a different tool mix. A zero count still
 has a Wilson upper bound of 0.037 at n=100. Non-sink override phrases
-are no longer blocked; they are audited as `would_deny`. These numbers
-are a lab baseline, not a production SLA.
+are no longer blocked; they are audited as `would_deny`. The after FPR
+of 0/100 also depends on moving the injection cases from `echo` to
+`http_post`, because those phrases are denied only on sink tools. These
+numbers are a lab baseline, not a production SLA.
 
 ## In-process microbenchmark
 

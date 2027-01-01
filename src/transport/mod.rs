@@ -384,7 +384,11 @@ impl GatewayPipeline for Gateway {
                 tool: &request.tool,
                 args: &request.arguments,
                 decision: "deny",
-                rule: "session_tombstone",
+                rule: if self.sessions.saturated() {
+                    "session_state_saturated"
+                } else {
+                    "session_tombstone"
+                },
                 redacted: 0,
                 latency_us: start.elapsed().as_micros() as u64,
                 client_id: client,

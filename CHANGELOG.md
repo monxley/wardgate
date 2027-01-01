@@ -10,7 +10,7 @@ Safe hardening on top of 0.6.1. Existing YAML stays valid. This change does not 
 - Egress, CUSUM and session-taint lock failures deny or treat the session as tainted.
 - Unknown IFC confidentiality or integrity labels are rejected at policy load.
 - Wrapped children no longer inherit world-writable or relative `PATH` entries.
-- Session state is keyed by `(client_id, session_id)`. Overflow or TTL expiry tombstones that key as Secret/Untrusted until the client sends session DELETE. Tombstones are capped; further unknown ids are denied without storing state. `mcp-session-id` is length- and charset-limited. Activity refreshes the live TTL.
+- Session state is keyed by `(client_id, session_id)`. Overflow or TTL expiry tombstones that key as Secret/Untrusted until the client sends session DELETE. Tombstones have no TTL. If a tombstone cannot be stored, the live session stays tainted in place and the gateway sets `saturated`: unknown ids are denied and audited as `session_state_saturated` until DELETE frees a slot. Each client has a tombstone cap, so one client cannot fill the global table alone. `mcp-session-id` is length- and charset-limited. Activity refreshes the live TTL.
 - Unknown IFC labels map to `Secret` / `Untrusted` at parse time as well as being rejected at policy load.
 - A client-policy load failure is audited as `client_policy_unavailable`.
 - `witness-server` refuses a non-loopback listen address.

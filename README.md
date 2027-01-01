@@ -195,7 +195,7 @@ $ echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","a
 
 ## Policy
 
-Start with this `policy.yaml`. The first matching tool glob wins. A failed constraint denies the call. Payload limits count serialized arguments.
+Start with this `policy.yaml`. The first matching tool glob wins. A failed constraint denies the call. Payload limits count serialized arguments. A tool glob of `*` and `defaults.action: allow` also match `prompt:<name>` and `completion:<ref>`.
 
 ```yaml
 version: 1
@@ -382,7 +382,7 @@ Use `--checkpoint-sink` to retain checkpoints independently. Repeat `--witness U
 
 ## Benchmarks
 
-Public end-to-end FPR/FNR, latency, throughput and RSS live in [docs/METRICS.md](docs/METRICS.md) and [`benches/`](benches/). A 0/100 false-negative rate on that synthetic corpus is a lower-bound estimate from cases written alongside the detectors, not a claim about unseen attacks. The Criterion numbers below are the in-process microbenchmark.
+Public end-to-end FPR/FNR, latency, throughput and RSS live in [docs/METRICS.md](docs/METRICS.md) and [`benches/`](benches/). A 0/100 false-negative rate on that synthetic corpus is a lower-bound estimate from cases written alongside the detectors, not a claim about unseen attacks. The later 0/100 false-positive rate also depends on moving the injection cases from `echo` to the sink tool `http_post`. The Criterion numbers below are the in-process microbenchmark.
 
 Local release measurements on Linux x86-64, Rust 1.100.1. Criterion used 30 samples, a 1 s warm-up, and 2 s measurement per benchmark. Host CPU was the cloud runner for this revision, not the v0.1 Ryzen 5 3600 baseline machine.
 
