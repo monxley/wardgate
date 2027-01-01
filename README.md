@@ -4,7 +4,8 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.6.0-orange.svg)](#benchmarks)
+[![Release](https://img.shields.io/badge/version-0.6.1-orange.svg)](#benchmarks)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardgate)
 
 **English** · [Русский](README.ru.md)
 
@@ -380,6 +381,8 @@ Use `--checkpoint-sink` to retain checkpoints independently. Repeat `--witness U
 - Deterministic secret scanner (`aho-corasick` + `RegexSet`), with Shannon entropy used only as a length- and context-gated secondary filter. Percent, hex and selected base64 payloads are decoded before matching.
 
 ## Benchmarks
+
+Public end-to-end FPR/FNR, latency, throughput and RSS live in [docs/METRICS.md](docs/METRICS.md) and [`benches/`](benches/). The Criterion numbers below are the in-process microbenchmark.
 
 Local release measurements on Linux x86-64, Rust 1.100.1. Criterion used 30 samples, a 1 s warm-up, and 2 s measurement per benchmark. Host CPU was the cloud runner for this revision, not the v0.1 Ryzen 5 3600 baseline machine.
 

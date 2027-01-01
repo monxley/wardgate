@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — fail-closed client policies, public metrics, 0.7.0 plan
+
+Safe hardening on top of 0.6.1. Existing YAML stays valid. This change does not create a release tag.
+
+### Fixed
+
+- A missing or invalid per-client policy now denies that client instead of falling back to the gateway default.
+- Egress, CUSUM and session-taint lock failures deny or treat the session as tainted.
+- Unknown IFC confidentiality or integrity labels are rejected at policy load.
+- Wrapped children no longer inherit world-writable `PATH` entries.
+- `witness-server` refuses a non-loopback listen address.
+- `--allow-degraded-sandbox` and `--observe` print a loud stderr warning. Observe now increments the degraded-sandbox metric.
+- Installers reject `SHA256SUMS` entries that are not 64-hex SHA-256 digests.
+
+### Added
+
+- Security audit: [docs/SECURITY_AUDIT_2027-01.md](docs/SECURITY_AUDIT_2027-01.md).
+- 0.7.0 plan: [docs/ROADMAP-0.7.md](docs/ROADMAP-0.7.md).
+- Public benchmark harness in `benches/` and [docs/METRICS.md](docs/METRICS.md).
+
 ## 0.6.0 — 2026-12-26
 
 Fail-closed security upgrade on top of v0.5.0. Existing YAML that omits the new fields stays valid. Enforce-mode `wrap` now requires the Linux sandbox unless `--allow-degraded-sandbox` or `--observe` is set.

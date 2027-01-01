@@ -4,7 +4,8 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.6.0-orange.svg)](#бенчмарки)
+[![Release](https://img.shields.io/badge/version-0.6.1-orange.svg)](#бенчмарки)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardgate)
 
 [English](README.md) · **Русский**
 
@@ -370,6 +371,8 @@ wardgate audit export --log audit.jsonl --format sarif
 - Детерминированный сканер секретов (`aho-corasick` + `RegexSet`); энтропия Шеннона используется только как вторичный фильтр с порогами длины и контекста. Percent-, hex- и выбранные base64-полезные нагрузки декодируются до сопоставления.
 
 ## Бенчмарки
+
+Публичные end-to-end FPR/FNR, задержка, пропускная способность и RSS описаны в [docs/METRICS.md](docs/METRICS.md) и [`benches/`](benches/). Числа Criterion ниже относятся к внутрипроцессному микробенчмарку.
 
 Локальные измерения release-сборки на Linux x86-64, Rust 1.100.1. Criterion использовал 30 выборок, разогрев 1 с и измерение 2 с на бенчмарк. CPU хоста — облачный runner этой ревизии, а не базовая машина v0.1 Ryzen 5 3600.
 

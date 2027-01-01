@@ -1,0 +1,32 @@
+version: 1
+# Benchmark policy for the public harness. Default deny.
+# Secret-shaped fixtures in the corpus are synthetic and marked FAKE.
+defaults:
+  action: deny
+  max_calls: 100000
+  max_payload_bytes: 65536
+  redact_secrets_in_responses: true
+  tools_list: warn
+  tools_call: block
+  session_rules:
+    - name: no-exfil-after-dotenv
+      after_tools: ["fs_read"]
+      after_paths: ["**/.env"]
+      then_tools: ["http_post"]
+      action: deny
+sandbox:
+  isolate_network: false
+  # The harness rewrites this block at runtime with absolute grants for the
+  # repository, the Python runtime and system prefixes so Landlock can start
+  # benches/echo_mcp.py.
+tools:
+  - name: echo
+    action: allow
+  - name: fs_read
+    action: allow
+    path_allow: ["/srv/data", "/srv/data/**"]
+  - name: http_post
+    action: allow
+    domain_allow: ["example.org", "*.example.org"]
+  - name: shell_exec
+    action: deny

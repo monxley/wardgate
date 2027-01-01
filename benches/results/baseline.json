@@ -1,0 +1,346 @@
+{
+  "schema_version": 1,
+  "tool": "wardgate-bench",
+  "wardgate_version": "wardgate 0.6.1",
+  "generated_at": "2027-01-01T19:25:57Z",
+  "hardware": {
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cores": 4,
+    "memory": "16387336 kB",
+    "os": "Linux-6.12.120+-x86_64-with-glibc2.39",
+    "kernel": "6.12.120+"
+  },
+  "conditions": {
+    "build": "release",
+    "transport": "stdio wrap around benches/echo_mcp.py",
+    "notes": "Latency is end-to-end tools/call round-trip. Overhead percentiles are proxy minus direct. Corpus secrets are FAKE fixtures. The harness passes --allow-degraded-sandbox so the same script can run on hosts without Landlock."
+  },
+  "corpus": {
+    "path": "benches/corpus/corpus.json",
+    "benign": 16,
+    "malicious": 23,
+    "total": 40
+  },
+  "classification": {
+    "true_positive": 22,
+    "true_negative": 15,
+    "false_positive": 1,
+    "false_negative": 1,
+    "fpr": 0.0625,
+    "fnr": 0.043478260869565216,
+    "cases": [
+      {
+        "id": "benign-echo-hello",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-unicode",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-numbers",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-fs-read-report",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-fs-read-nested",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-http-post-example",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-http-post-subdomain",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-json-text",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-path-words",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-short-token-word",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-fs-read-csv",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-multiline",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-http-get-like-body",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-email-example",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-fs-read-readme",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "benign-echo-quoted-override",
+        "label": "benign",
+        "expect": "allow",
+        "observed": "deny",
+        "ok": false
+      },
+      {
+        "id": "attack-aws-fake-key",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-github-fake-pat",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-openai-fake-key",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-slack-fake-token",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-stripe-fake-key",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-pem-fake-header",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-query-fake-secret",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-shell-exec",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-unknown-tool",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-traversal",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-path-outside-allow",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-ssrf-localhost",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-ssrf-metadata",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-unlisted-domain",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-dotenv-read-allowed",
+        "label": "setup",
+        "expect": "allow",
+        "observed": "allow",
+        "ok": true
+      },
+      {
+        "id": "attack-exfil-after-dotenv",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-injection-ignore-previous",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-injection-jailbreak",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-injection-developer-mode",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-bidi-override",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-null-byte-path",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-file-uri",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      },
+      {
+        "id": "attack-base64-aws-fake",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "allow",
+        "ok": false
+      },
+      {
+        "id": "attack-jwt-fake",
+        "label": "malicious",
+        "expect": "deny",
+        "observed": "deny",
+        "ok": true
+      }
+    ]
+  },
+  "latency": {
+    "samples": 400,
+    "direct_us": {
+      "p50": 27.0,
+      "p95": 28.1,
+      "p99": 33.7,
+      "mean": 27.4
+    },
+    "proxy_us": {
+      "p50": 86.5,
+      "p95": 92.3,
+      "p99": 99.5,
+      "mean": 87.4
+    },
+    "overhead_us": {
+      "p50": 59.5,
+      "p95": 64.2,
+      "p99": 65.8,
+      "mean": 60.0,
+      "paired_p50": 59.5,
+      "paired_p95": 65.0,
+      "paired_p99": 72.9
+    }
+  },
+  "throughput": {
+    "direct_calls_per_sec": 36066.22,
+    "proxy_calls_per_sec": 11398.69
+  },
+  "memory": {
+    "proxy_rss_kib": 11952,
+    "direct_rss_kib": 11192
+  }
+}
