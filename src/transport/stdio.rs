@@ -64,6 +64,7 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
+    pipeline.session_opened_for(None, "default");
     pipeline.configure_child(&mut cmd)?;
     let mut child = cmd.spawn()?;
     let mut sink = child.stdin.take().unwrap();
@@ -88,7 +89,7 @@ pub async fn wrap(command: &[OsString], pipeline: &dyn GatewayPipeline) -> anyho
         let mut overlap = String::new();
         while let Some(line) = responses.next().await {
             let (bytes, tail) =
-                pipeline.response_overlap(line?.into_bytes(), Some("default"), &overlap)?;
+                pipeline.response_overlap(line?.into_bytes(), Some("default"), None, &overlap)?;
             overlap = tail;
             write_line(&mut *output.lock().await, &bytes).await?;
         }

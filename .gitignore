@@ -4,3 +4,5 @@ target/
 *.checkpoint
 SPEC.md
 demo/.run/
+benches/__pycache__/
+benches/**/__pycache__/

@@ -164,6 +164,9 @@ pub struct Defaults {
     pub max_egress_bits_per_min: Option<u64>,
     /// Enable the O(1) CUSUM anomaly detector.
     pub cusum: bool,
+    /// Extra JSON-RPC methods forwarded without a tool rule. Lifecycle methods
+    /// are always allowed. Unknown methods are denied unless listed here.
+    pub methods_allow: Vec<String>,
 }
 impl Default for Defaults {
     fn default() -> Self {
@@ -202,6 +205,7 @@ impl Default for Defaults {
             sliding_entropy_bits: None,
             max_egress_bits_per_min: None,
             cusum: false,
+            methods_allow: Vec::new(),
         }
     }
 }
@@ -441,6 +445,16 @@ impl Policy {
             d.secret_allowlist.len() <= MAX_SECRET_ALLOWLIST,
             "too many secret_allowlist entries"
         );
+        ensure!(
+            d.methods_allow.len() <= 32,
+            "too many methods_allow entries"
+        );
+        for method in &d.methods_allow {
+            ensure!(
+                !method.trim().is_empty() && method.len() <= 128,
+                "invalid methods_allow entry"
+            );
+        }
         let mut names = std::collections::HashSet::new();
         for p in &d.secret_patterns {
             ensure!(
@@ -504,6 +518,21 @@ impl Policy {
                 ensure!(
                     !p.split('/').any(|part| part == ".."),
                     "path matcher {p:?} must not contain '..'"
+                );
+            }
+            if let Some(label) = &r.confidentiality {
+                ensure!(
+                    matches!(
+                        label.to_ascii_lowercase().as_str(),
+                        "public" | "internal" | "secret"
+                    ),
+                    "unknown confidentiality label {label:?}; use public, internal or secret"
+                );
+            }
+            if let Some(label) = &r.integrity {
+                ensure!(
+                    matches!(label.to_ascii_lowercase().as_str(), "trusted" | "untrusted"),
+                    "unknown integrity label {label:?}; use trusted or untrusted"
                 );
             }
         }

@@ -203,7 +203,17 @@ impl PolicyEngine {
                 .egress_meter
                 .then_some(crate::policy::schema::DEFAULT_MAX_ENTROPY_BITS)
         });
-        self.egress.lock().ok()?.observe_ex(
+        let Ok(mut meter) = self.egress.lock() else {
+            return Some(crate::scanner::egress::EgressTrip {
+                rule: "egress_lock",
+                entropy_bits: 0.0,
+                payload_bytes: payload.len(),
+                window_bytes: 0,
+                max_entropy_bits: defaults.entropy_limit(),
+                max_egress_bytes_per_min: defaults.max_egress_bytes_per_min,
+            });
+        };
+        meter.observe_ex(
             session.unwrap_or("default"),
             &payload,
             crate::scanner::egress::EgressLimits {
@@ -220,16 +230,19 @@ impl PolicyEngine {
             return false;
         }
         if let Some(id) = session {
-            if let Ok(mut sessions) = self.sessions.lock() {
-                if let Some(quota) = sessions.get_mut(id) {
-                    return quota.observe_cusum(weight);
+            match self.sessions.lock() {
+                Ok(mut sessions) => {
+                    if let Some(quota) = sessions.get_mut(id) {
+                        return quota.observe_cusum(weight);
+                    }
                 }
+                Err(_) => return true,
             }
         }
-        self.quota
-            .lock()
-            .ok()
-            .is_some_and(|mut q| q.observe_cusum(weight))
+        match self.quota.lock() {
+            Ok(mut q) => q.observe_cusum(weight),
+            Err(_) => true,
+        }
     }
     pub fn pin_tools_enabled(&self) -> bool {
         let d = self.defaults();

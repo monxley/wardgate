@@ -15,7 +15,7 @@ use wardgate::{
 };
 
 fn gate(yaml: &str) -> Gateway {
-    Gateway {
+    let gate = Gateway {
         policy: PolicyEngine::from_yaml(yaml).unwrap(),
         require_sandbox: false,
         audit: None,
@@ -24,9 +24,12 @@ fn gate(yaml: &str) -> Gateway {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
-    }
+    };
+    gate.sessions.open_session(Some("default"), None);
+    gate
 }
 
 #[tokio::test]
@@ -63,9 +66,11 @@ async fn egress_budget_quarantines_minute_overflow() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };
+    gate.sessions.open_session(Some("default"), None);
     let first = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"abcdefghij"}}});
     assert!(matches!(
         process(&gate, first.to_string().as_bytes()).await,

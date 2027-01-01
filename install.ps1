@@ -54,7 +54,11 @@ function Invoke-Https([string]$Url, [string]$OutFile) {
 }
 
 function Get-LatestTag([string]$Repo) {
-    $resp = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -UseBasicParsing -MaximumRedirection 5
+    $latest = "https://github.com/$Repo/releases/latest"
+    if (-not $latest.StartsWith("https://")) {
+        throw "install.ps1: HTTPS only, refused $latest"
+    }
+    $resp = Invoke-WebRequest -Uri $latest -UseBasicParsing -MaximumRedirection 5
     $final = $null
     if ($resp.BaseResponse.PSObject.Properties.Name -contains "ResponseUri") {
         $final = $resp.BaseResponse.ResponseUri.AbsoluteUri
@@ -62,6 +66,9 @@ function Get-LatestTag([string]$Repo) {
         $final = $resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
     } else {
         throw "install.ps1: could not read the redirected release URL for $Repo"
+    }
+    if (-not $final.StartsWith("https://")) {
+        throw "install.ps1: latest release redirect left HTTPS: $final"
     }
     $tag = ($final.TrimEnd("/") -split "/")[-1]
     if ($tag -notmatch "^v[0-9]") {
@@ -85,8 +92,12 @@ function Get-Sha256SumsMap([string]$Path) {
         if (-not $line) { return }
         $parts = $line -split "\s+"
         if ($parts.Count -ge 2) {
+            $digest = $parts[0].ToLowerInvariant()
+            if ($digest -notmatch "^[0-9a-f]{64}$") {
+                throw "install.ps1: SHA256SUMS entry is not a SHA-256 hex digest"
+            }
             $name = $parts[1].TrimStart("*")
-            $map[$name] = $parts[0].ToLowerInvariant()
+            $map[$name] = $digest
         }
     }
     return $map
@@ -100,6 +111,9 @@ function Select-Asset($Map, [string[]]$Candidates) {
 }
 
 function Assert-Sha256([string]$File, [string]$Expected, [string]$Asset) {
+    if ($Expected -notmatch "^[0-9a-fA-F]{64}$") {
+        throw "install.ps1: SHA256SUMS entry for $Asset is not a SHA-256 hex digest"
+    }
     $actual = (Get-FileHash -Algorithm SHA256 -Path $File).Hash.ToLowerInvariant()
     if ($actual -ne $Expected.ToLowerInvariant()) {
         throw "install.ps1: SHA-256 mismatch for $Asset`n  expected $Expected`n  actual   $actual"

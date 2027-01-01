@@ -48,6 +48,10 @@ pub async fn run(
     witness_id: String,
 ) -> Result<()> {
     ensure!(!pubkeys.is_empty(), "witness-server requires --pubkey");
+    ensure!(
+        listen.ip().is_loopback(),
+        "refusing to expose witness-server on a non-loopback address"
+    );
     let mut keys = Vec::new();
     for path in pubkeys {
         keys.push(load_pub(path)?);

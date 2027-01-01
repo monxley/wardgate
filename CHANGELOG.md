@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.0 — 2027-01-02
+
+Fail-closed hardening on top of 0.6.1. Existing YAML stays valid. HTTP clients must follow the session rules below.
+
+### Breaking
+
+- After HTTP `initialize`, the client must send the upstream `mcp-session-id`. An unknown or expired id returns HTTP 404 and `unknown mcp-session-id; re-initialize`. A 404 does not delete session state.
+- A client that has reached its session cap cannot initialize. The gateway returns HTTP 503 until that client sends DELETE for its own session.
+- The stdio session name `default` is accepted only in stdio mode. Over HTTP, `mcp-session-id: default` returns 404. If the upstream returns `default` on initialize, the gateway answers HTTP 502 and does not record the session.
+- A stateless upstream that never returns `mcp-session-id` cannot be used over HTTP. Later requests fail closed with 404.
+- Unknown JSON-RPC methods are denied by default. The client receives error `-32001` with `method <name> denied by wardgate policy; allow it via methods_allow`.
+- `wardgate run` rejects `--max-sessions` below 4.
+
+### Fixed
+
+- A missing or invalid per-client policy now denies that client instead of falling back to the gateway default.
+- Egress, CUSUM and session-taint lock failures deny or treat the session as tainted.
+- Unknown IFC confidentiality or integrity labels are rejected at policy load. Unknown values also parse as `Secret` / `Untrusted`.
+- Wrapped children no longer inherit world-writable or relative `PATH` entries.
+- Session state is keyed by `(client_id, session_id)`. A session is recorded only when the upstream opens it. TTL expiry tombstones that key as Secret/Untrusted until the client sends DELETE for that same key. Tombstones have no TTL. If a tombstone cannot be stored, the live session stays tainted in place. `mcp-session-id` is length- and charset-limited. A live call refreshes the TTL. `label` does not refresh an expired session.
+- The anonymous client cap is `max(1, floor(max_sessions * anonymous_session_share / 100))`, and at least one global slot stays reserved for an authenticated client. Defaults remain `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. A flag value of 0 is coerced to 1 and logged. `--max-sessions` and `--max-sessions-per-client` are clamped to 1,000,000.
+- If wardgate cannot record an id the upstream already issued, later requests return 404. That is an availability failure, not a clean reuse of the session.
+- A client-policy load failure is audited as `client_policy_unavailable`.
+- `witness-server` refuses a non-loopback listen address.
+- `--allow-degraded-sandbox` and `--observe` print a loud stderr warning. Observe now increments the degraded-sandbox metric.
+- Installers reject `SHA256SUMS` entries that are not 64-hex SHA-256 digests.
+
+### Changed
+
+- A notification with an `id` is a request and is not treated as lifecycle. `prompts/get` is authorized as `prompt:<name>` and `completion/complete` as `completion:<ref>`, so a prompt does not inherit a tool of the same name. List an extra method in `defaults.methods_allow`. Client policies use their own `methods_allow`.
+- Override phrases and loopback addresses on non-sink tools are audited as `would_deny` and are not blocked. Sink tools (network, shell, write) still deny them.
+
+### Added
+
+- Security audit: [docs/SECURITY_AUDIT_2027-01.md](docs/SECURITY_AUDIT_2027-01.md).
+- 0.7.0 plan: [docs/ROADMAP-0.7.md](docs/ROADMAP-0.7.md).
+- Public benchmark harness in `benches/` and [docs/METRICS.md](docs/METRICS.md).
+- Flags `--session-ttl-secs`, `--max-sessions`, `--max-sessions-per-client`, and `--anonymous-session-share`.
+
 ## 0.6.0 — 2026-12-26
 
 Fail-closed security upgrade on top of v0.5.0. Existing YAML that omits the new fields stays valid. Enforce-mode `wrap` now requires the Linux sandbox unless `--allow-degraded-sandbox` or `--observe` is set.

@@ -152,41 +152,52 @@ enum Client {
     Local(Router),
 }
 impl Client {
-    async fn post(&self, v: &Value) -> (String, String) {
+    async fn post(&self, v: &Value, session: Option<&str>) -> (String, String, Option<String>) {
         match self {
             Self::Network(c, url) => {
-                let r = c
+                let mut req = c
                     .post(url)
                     .json(v)
-                    .header("accept", "application/json, text/event-stream")
-                    .send()
-                    .await
-                    .unwrap()
-                    .error_for_status()
-                    .unwrap();
+                    .header("accept", "application/json, text/event-stream");
+                if let Some(id) = session {
+                    req = req.header("mcp-session-id", id);
+                }
+                let r = req.send().await.unwrap().error_for_status().unwrap();
+                let issued = r
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 (
                     r.headers()["content-type"].to_str().unwrap().into(),
                     r.text().await.unwrap(),
+                    issued,
                 )
             }
             Self::Local(app) => {
-                let r = app
-                    .clone()
-                    .oneshot(
-                        Request::post("/mcp")
-                            .header("host", "localhost")
-                            .header("content-type", "application/json")
-                            .header("accept", "application/json, text/event-stream")
-                            .body(Body::from(v.to_string()))
-                            .unwrap(),
-                    )
-                    .await
+                let mut request = Request::post("/mcp")
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json, text/event-stream")
+                    .body(Body::from(v.to_string()))
                     .unwrap();
+                if let Some(id) = session {
+                    request
+                        .headers_mut()
+                        .insert("mcp-session-id", id.parse().unwrap());
+                }
+                let r = app.clone().oneshot(request).await.unwrap();
                 assert!(r.status().is_success());
+                let issued = r
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 (
                     r.headers()["content-type"].to_str().unwrap().into(),
                     String::from_utf8(to_bytes(r.into_body(), 65536).await.unwrap().to_vec())
                         .unwrap(),
+                    issued,
                 )
             }
         }
@@ -251,6 +262,7 @@ async fn exercise(sse: bool) {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     });
@@ -268,7 +280,7 @@ async fn exercise(sse: bool) {
             _ => panic!("unexpected method"),
         };
         let reply = json!({"jsonrpc":"2.0","id":v["id"],"result":result});
-        if sse {
+        let mut response = if sse {
             (
                 [("content-type", "text/event-stream")],
                 format!("event: message\ndata: {reply}\n\n"),
@@ -276,13 +288,23 @@ async fn exercise(sse: bool) {
                 .into_response()
         } else {
             Json(reply).into_response()
+        };
+        if v["method"] == "initialize" {
+            response
+                .headers_mut()
+                .insert("mcp-session-id", "sess1".parse().unwrap());
         }
+        response
     };
     let mock = Router::new().route("/mcp", post(handler));
     let client = client(mock, gate).await;
     let mut replies = vec![];
+    let mut session = None;
     for v in requests() {
-        let (mime, body) = client.post(&v).await;
+        let (mime, body, issued) = client.post(&v, session.as_deref()).await;
+        if let Some(id) = issued {
+            session = Some(id);
+        }
         let data = if sse && v["id"] != 4 {
             assert_eq!(mime, "text/event-stream");
             body.strip_prefix("event: message\ndata: ")

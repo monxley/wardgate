@@ -4,7 +4,8 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-0.6.0-orange.svg)](#бенчмарки)
+[![Release](https://img.shields.io/badge/version-0.7.0-orange.svg)](#бенчмарки)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardgate)
 
 [English](README.md) · **Русский**
 
@@ -126,21 +127,17 @@ wardgate run --policy examples/echo.yaml --upstream http://127.0.0.1:9000/mcp \
 
 `--auth-tokens-file` сопоставляет хешированные или открытые токены с `client_id` для HTTP-развёртываний с несколькими клиентами. Сырые токены не логируются. Работающий шлюз перечитывает политику по `SIGHUP`; невалидный файл оставляет предыдущую политику без изменений.
 
-## Живая демонстрация (v0.4.1)
+## Живая демонстрация (0.7.0)
 
-Эти снимки сняты с опубликованного релизного бинарника `v0.4.1` (`wardgate-linux-x86_64`, SHA-256 `7aeb55494b3f580edc71d007c346ce1fc8fdce409fea3c225bb84ffab88b80e2`) против локального тестового MCP-сервера `stdio` и настоящего `skill-gate` 0.2.0. Это по-прежнему последние снимки опубликованного релиза. Секреты в транскриптах синтетические; `AKIAIOSFODNN7EXAMPLE` — официальный пример ключа из документации AWS.
+Эти снимки терминала сняты с `wardgate 0.7.0` из этого дерева на настоящем демо против локальных `wardmem 0.6.1` и `skill-gate 0.5.0`. В файле рабочей области только синтетический placeholder `DEMO_API_KEY`. Порт sink и хеш аудита меняются при каждом запуске.
 
-![Контрольные суммы релиза, findings skill-gate, baseline schema_version 2 и отказ output_drift](docs/assets/v0.4.1-01-preflight-and-drift.png)
+![demo/run.sh с wardgate 0.7.0: skill-gate блокирует helper, шлюз редактирует синтетический ключ из dotenv, отклоняет POST, wardmem проверяет цепочку аудита](docs/assets/v0.7.0-demo.png)
 
-Проверка контрольных сумм, `wardgate --version` (`0.4.1`), `preflight` PASS (код выхода `0`) и BLOCK (код выхода `20`) с полным JSON `findings`, включая `SG-INJ-001`, baseline `schema_version: 2` и `output_drift`, который разбирает JSON внутри `content[].text`: скалярное изменение `uptime_s: 3601` разрешено, лишний ключ `evil_key` и смена типа отклоняются с `-32001`.
+`./demo/run.sh` печатает версии бандла, BLOCK `SG-EXF-001`, отредактированное чтение (`DEMO_API_KEY=[REDACTED:DEMO_KEY]`), отказ (`rule_id=no-exfil-after-dotenv`) и `wardmem verify`.
 
-![Старт песочницы по умолчанию, ошибки абсолютных путей и runtime-блокировки](docs/assets/v0.4.1-02-runtime-blocks.png)
+![demo/run.sh --control с wardgate 0.7.0: тот же POST разрешён, когда правил сессии нет](docs/assets/v0.7.0-demo-control.png)
 
-Старт Linux-песочницы по умолчанию (`sandbox active (landlock abi=6, seccomp=on)` без `--require-sandbox`), отказ относительным путям с сообщением `must be an absolute path`, Unicode-проверка `tools/call` (`tools_call_unicode`), редакция ответа (`[REDACTED:AWS]`, `[REDACTED:GITHUB]`) с привязкой к `"tool_name":"fs_read"`, session taint (`no-exfil-after-secret`) и секрет, разрезанный между двумя вызовами `note_append` (`cross_call_secret`).
-
-![Отказ unanchored verify, checkpoint mismatch, успешный verify и audit summary](docs/assets/v0.4.1-03-audit-verify.png)
-
-События аудита ответов с исходным `tool_name`, отказ `wardgate verify --log tampered.jsonl` без якоря (код выхода `2`), `checkpoint mismatch` на переписанном журнале (код выхода `2`), успешный `verify` (`tree_size=... root=...`, код выхода `0`) и `wardgate audit summary`.
+`./demo/run.sh --control` повторяет чтение и POST без правила сессии. Sink получает отредактированный маркер, и скрипт печатает `control ok`.
 
 ## Удобство работы с политикой
 
@@ -192,7 +189,7 @@ $ echo '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","a
 
 ## Политика
 
-Начните с такого `policy.yaml`. Побеждает первый совпавший glob инструмента. Невыполненное ограничение запрещает вызов. Лимит полезной нагрузки считает сериализованные аргументы.
+Начните с такого `policy.yaml`. Побеждает первый совпавший glob инструмента. Невыполненное ограничение запрещает вызов. Лимит полезной нагрузки считает сериализованные аргументы. Glob `*` и `defaults.action: allow` также совпадают с `prompt:<name>` и `completion:<ref>`.
 
 ```yaml
 version: 1
@@ -213,6 +210,8 @@ wardgate validate-policy --policy policy.yaml
 ```
 
 Ограничения путей, allowlist доменов, rate limit и правила подтверждения смотрите в [examples/policy.yaml](examples/policy.yaml). `path_allow`, `path_deny` и sandbox-гранты должны быть абсолютными путями (или glob, начинающимся с `*`, например `**/.env`). Относительные пути вроде `repo/README.md` отклоняются. Опциональные `defaults.secret_patterns` и `defaults.secret_allowlist` добавляют пользовательские regex сканера с лимитами длины и размера компиляции. Для реального дочернего процесса замените mock-команду его исполняемым файлом и аргументами и явно включите runtime-зависимости в sandbox-гранты. На Linux wrap в режиме enforce требует Landlock + seccomp и завершается с ошибкой, если эти механизмы недоступны. `--allow-degraded-sandbox` разрешает деградацию явно; факт opt-in пишется в лог и метрики. `--observe` сохраняет прежний путь с предупреждением.
+
+HTTP-сессия создаётся только когда upstream возвращает `mcp-session-id` на `initialize` без сессии. Клиент должен передавать этот идентификатор в следующих запросах. Неизвестный или истёкший идентификатор отклоняется с HTTP 404 и `unknown mcp-session-id; re-initialize`. Ответ 404 не удаляет состояние сессии. Клиент, достигший лимита сессий, получает HTTP 503 и не может выполнить initialize, пока не отправит DELETE. Имя stdio-сессии `default` по HTTP не принимается. Stateless upstream, который никогда не возвращает `mcp-session-id`, по HTTP работать не будет: следующие запросы завершаются 404. Если upstream вернул идентификатор, а wardgate не смог его записать, клиент увидит этот идентификатор один раз, а следующие запросы получат 404. Это отказ доступности, а не способ повторно использовать tainted-сессию. Значения по умолчанию: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. Анонимный лимит равен `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, и хотя бы один глобальный слот остаётся для аутентифицированного клиента. `wardgate run` отклоняет `--max-sessions` меньше 4. Если upstream возвращает `mcp-session-id: default` на initialize, шлюз отвечает HTTP 502. Без аутентификации или с одним общим bearer-токеном все вызывающие стороны — это клиент `""` и общая квота, поэтому любой пользователь может исчерпать её для остальных. Используйте `--auth-tokens-file` с отдельным токеном на клиента.
 
 `tools_list` принимает `off`, `warn` (по умолчанию) или `block`. Опциональный `tools_list_pin` указывает на JSON-пин хешей `name`, `description` и `inputSchema`. Пины v0.2 только с description по-прежнему загружаются. `--quota-state` сохраняет бюджеты `max_calls` и корзины rate-limit между перезапусками.
 
@@ -370,6 +369,8 @@ wardgate audit export --log audit.jsonl --format sarif
 - Детерминированный сканер секретов (`aho-corasick` + `RegexSet`); энтропия Шеннона используется только как вторичный фильтр с порогами длины и контекста. Percent-, hex- и выбранные base64-полезные нагрузки декодируются до сопоставления.
 
 ## Бенчмарки
+
+Публичные end-to-end FPR/FNR, задержка, пропускная способность и RSS описаны в [docs/METRICS.md](docs/METRICS.md) и [`benches/`](benches/). Нулевая доля ложноотрицательных результатов 0/100 на этом синтетическом корпусе — нижняя оценка по случаям, написанным вместе с детекторами, а не вывод о неизвестных атаках. Поздняя нулевая доля ложноположительных результатов 0/100 также связана с переносом случаев инъекции с `echo` на sink-инструмент `http_post`. Числа Criterion ниже относятся к внутрипроцессному микробенчмарку.
 
 Локальные измерения release-сборки на Linux x86-64, Rust 1.100.1. Criterion использовал 30 выборок, разогрев 1 с и измерение 2 с на бенчмарк. CPU хоста — облачный runner этой ревизии, а не базовая машина v0.1 Ryzen 5 3600.
 

@@ -106,6 +106,7 @@ async fn percent_encoded_secret_is_blocked() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };
@@ -167,9 +168,11 @@ async fn observe_mode_logs_without_blocking() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };
+    gate.sessions.open_session(Some("default"), None);
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
     assert!(matches!(
         process(&gate, call.to_string().as_bytes()).await,
@@ -214,6 +217,7 @@ async fn gateway_redacts_with_tools_list_warn_default() {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
     };

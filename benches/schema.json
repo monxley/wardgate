@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/monxley/wardgate/benches/schema.json",
+  "title": "wardgate benchmark results",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "wardgate_version",
+    "generated_at",
+    "hardware",
+    "conditions",
+    "corpus",
+    "classification",
+    "latency",
+    "throughput",
+    "memory"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "tool": { "type": "string" },
+    "wardgate_version": { "type": "string" },
+    "generated_at": { "type": "string" },
+    "hardware": {
+      "type": "object",
+      "required": ["cpu", "cores", "memory", "os", "kernel"],
+      "properties": {
+        "cpu": { "type": "string" },
+        "cores": { "type": "integer" },
+        "memory": { "type": "string" },
+        "os": { "type": "string" },
+        "kernel": { "type": "string" }
+      }
+    },
+    "conditions": {
+      "type": "object",
+      "required": ["build", "transport", "notes"],
+      "properties": {
+        "build": { "type": "string" },
+        "transport": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "required": ["path", "benign", "malicious", "total"],
+      "properties": {
+        "path": { "type": "string" },
+        "benign": { "type": "integer" },
+        "malicious": { "type": "integer" },
+        "total": { "type": "integer" }
+      }
+    },
+    "classification": {
+      "type": "object",
+      "required": [
+        "true_positive",
+        "true_negative",
+        "false_positive",
+        "false_negative",
+        "fpr",
+        "fnr",
+        "fpr_ci95",
+        "fnr_ci95",
+        "benign_n",
+        "malicious_n",
+        "cases"
+      ],
+      "properties": {
+        "true_positive": { "type": "integer" },
+        "true_negative": { "type": "integer" },
+        "false_positive": { "type": "integer" },
+        "false_negative": { "type": "integer" },
+        "fpr": { "type": "number" },
+        "fnr": { "type": "number" },
+        "fpr_ci95": { "$ref": "#/$defs/interval" },
+        "fnr_ci95": { "$ref": "#/$defs/interval" },
+        "benign_n": { "type": "integer" },
+        "malicious_n": { "type": "integer" },
+        "cases": { "type": "array" }
+      }
+    },
+    "latency": {
+      "type": "object",
+      "required": ["samples", "direct_us", "proxy_us", "overhead_us"],
+      "properties": {
+        "samples": { "type": "integer" },
+        "direct_us": { "$ref": "#/$defs/percentiles" },
+        "proxy_us": { "$ref": "#/$defs/percentiles" },
+        "overhead_us": { "$ref": "#/$defs/percentiles" }
+      }
+    },
+    "throughput": {
+      "type": "object",
+      "required": ["direct_calls_per_sec", "proxy_calls_per_sec"],
+      "properties": {
+        "direct_calls_per_sec": { "type": "number" },
+        "proxy_calls_per_sec": { "type": "number" }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "required": ["proxy_rss_kib", "direct_rss_kib"],
+      "properties": {
+        "proxy_rss_kib": { "type": ["integer", "null"] },
+        "direct_rss_kib": { "type": ["integer", "null"] }
+      }
+    }
+  },
+  "$defs": {
+    "interval": {
+      "type": "object",
+      "required": ["low", "high"],
+      "properties": {
+        "low": { "type": "number" },
+        "high": { "type": "number" }
+      }
+    },
+    "percentiles": {
+      "type": "object",
+      "required": ["p50", "p95", "p99"],
+      "properties": {
+        "p50": { "type": "number" },
+        "p95": { "type": "number" },
+        "p99": { "type": "number" }
+      }
+    }
+  }
+}

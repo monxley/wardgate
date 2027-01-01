@@ -140,7 +140,7 @@ pick_asset() {
     _sums="$1"
     shift
     for _cand in "$@"; do
-        if awk -v a="$_cand" '$2 == a || $2 == "*" a { found = 1 } END { exit found ? 0 : 1 }' "$_sums"; then
+        if awk -v a="$_cand" '{ sub(/\r$/, "", $2) } $2 == a || $2 == ("*" a) { found = 1 } END { exit found ? 0 : 1 }' "$_sums"; then
             echo "$_cand"
             return 0
         fi
@@ -149,7 +149,7 @@ pick_asset() {
 }
 
 expected_hash() {
-    awk -v a="$2" '$2 == a || $2 == "*" a { print $1; exit }' "$1"
+    awk -v a="$2" '{ sub(/\r$/, "", $1); sub(/\r$/, "", $2) } $2 == a || $2 == ("*" a) { print $1; exit }' "$1"
 }
 
 verify_sha256() {
@@ -159,6 +159,16 @@ verify_sha256() {
     _expected="$(expected_hash "$_sums" "$_asset")"
     if [ -z "$_expected" ]; then
         echo "install.sh: SHA256SUMS has no entry for ${_asset}" >&2
+        exit 1
+    fi
+    case "$_expected" in
+        *[!0123456789abcdefABCDEF]* | "")
+            echo "install.sh: SHA256SUMS entry for ${_asset} is not a SHA-256 hex digest" >&2
+            exit 1
+            ;;
+    esac
+    if [ "${#_expected}" -ne 64 ]; then
+        echo "install.sh: SHA256SUMS entry for ${_asset} is not a SHA-256 hex digest" >&2
         exit 1
     fi
     _actual="$(sha256_file "$_file")"

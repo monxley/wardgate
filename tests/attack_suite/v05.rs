@@ -10,7 +10,7 @@ use wardgate::{
 };
 
 fn gate(yaml: &str) -> Gateway {
-    Gateway {
+    let gate = Gateway {
         policy: PolicyEngine::from_yaml(yaml).unwrap(),
         approval: Box::new(AutoDenyGate),
         require_sandbox: false,
@@ -19,9 +19,12 @@ fn gate(yaml: &str) -> Gateway {
         metrics: Default::default(),
         policy_path: None,
         client_policies: Default::default(),
+        failed_clients: Default::default(),
         sessions: Default::default(),
         otel: None,
-    }
+    };
+    gate.sessions.open_session(Some("default"), None);
+    gate
 }
 
 #[test]
@@ -130,6 +133,7 @@ tools:
   - {name: echo, action: allow, unicode_check: off}
 "#,
     );
+    gateway.sessions.open_session(Some("s"), None);
     let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello"}}});
     assert!(matches!(
         wardgate::transport::process_in(&gateway, call.to_string().as_bytes(), Some("s")).await,
@@ -144,6 +148,7 @@ tools:
             .to_string()
             .into_bytes(),
             Some("s"),
+            None,
         )
         .unwrap();
     let text = String::from_utf8(out).unwrap();
