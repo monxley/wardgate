@@ -553,13 +553,19 @@ impl Options {
             log.enable_receipts(dir, key)?;
         }
         let mut gateway = Gateway::new(policy, approval, audit, self.observe);
+        if self.session_ttl_secs == 0
+            || self.max_sessions == 0
+            || self.max_sessions_per_client == 0
+            || self.anonymous_session_share == 0
+        {
+            tracing::warn!("session limit 0 is coerced to 1");
+        }
         gateway.sessions = wardgate::session::Sessions::with_limits(
             Duration::from_secs(self.session_ttl_secs.max(1)),
             self.max_sessions,
             self.max_sessions_per_client,
             self.anonymous_session_share,
         );
-        gateway.sessions.open_session(Some("default"), None);
         gateway.policy_path = Some(self.policy.clone());
         if gateway.policy.defaults().require_skill_lock {
             anyhow::ensure!(

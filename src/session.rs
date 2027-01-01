@@ -193,13 +193,16 @@ impl Sessions {
         max_per_client: usize,
         anonymous_share_percent: usize,
     ) -> Self {
+        if max_sessions == 0 || max_per_client == 0 || anonymous_share_percent == 0 {
+            tracing::warn!("session limit 0 is coerced to 1");
+        }
         Self {
             inflight: Mutex::default(),
             maps: Mutex::default(),
             shapes: Mutex::default(),
             ttl,
-            max_sessions: max_sessions.max(1),
-            max_per_client: max_per_client.max(1),
+            max_sessions: max_sessions.clamp(1, 1_000_000),
+            max_per_client: max_per_client.clamp(1, 1_000_000),
             anonymous_share_percent: anonymous_share_percent.clamp(1, 100),
             clock_start: Instant::now(),
             clock_offset: Mutex::new(Duration::ZERO),
@@ -208,13 +211,9 @@ impl Sessions {
 
     fn client_cap(&self, client: &str) -> usize {
         if client.is_empty() {
-            self.max_per_client
-                .min(
-                    self.max_sessions
-                        .saturating_mul(self.anonymous_share_percent)
-                        / 100,
-                )
-                .max(1)
+            self.max_sessions
+                .saturating_mul(self.anonymous_share_percent)
+                / 100
         } else {
             self.max_per_client
         }
@@ -241,11 +240,10 @@ impl Sessions {
                 continue;
             }
             let touched = live.touched;
-            Self::drop_live(maps, &key);
-            if !self.store_tombstone(maps, key.clone()) {
-                maps.seen.insert(key.clone(), Live { touched, gen });
-                *maps.clients.entry(key.0.clone()).or_insert(0) += 1;
-                maps.expiry.push(Reverse((now + ttl, gen, key)));
+            if self.store_tombstone(maps, key.clone()) {
+                Self::drop_live(maps, &key);
+            } else {
+                maps.expiry.push(Reverse((touched + ttl, gen, key)));
             }
         }
         if maps.expiry.len() > maps.seen.len().saturating_mul(2).saturating_add(16) {
@@ -495,9 +493,15 @@ impl Sessions {
                 if maps.tombstones.contains(&key) || !maps.seen.contains_key(&key) {
                     return Self::secret_untrusted();
                 }
-                if maps.seen.contains_key(&key) {
-                    Self::refresh(&mut maps, &key, self.now(), self.ttl);
+                let now = self.now();
+                if maps
+                    .seen
+                    .get(&key)
+                    .is_some_and(|live| now.duration_since(live.touched) >= self.ttl)
+                {
+                    return Self::secret_untrusted();
                 }
+                Self::refresh(&mut maps, &key, now, self.ttl);
                 maps.labels.get(&key).copied().unwrap_or_default()
             }
             Err(_) => Self::secret_untrusted(),
@@ -1057,14 +1061,26 @@ mod tests {
     #[test]
     fn anonymous_client_is_capped_at_a_quarter_of_the_global_table() {
         let sessions = Sessions::default();
-        for i in 0..256 {
+        for i in 0..1024 {
             assert!(sessions.open_session(Some(&format!("n{i}")), None));
         }
+        assert_eq!(sessions.live_len(), 1024);
         assert!(!sessions.can_open(None));
         assert!(!sessions.open_session(Some("overflow"), None));
         assert!(sessions.can_open(Some("alpha")));
         assert!(sessions.open_session(Some("a0"), Some("alpha")));
-        assert!(sessions.live_len() <= 1024);
+    }
+
+    #[test]
+    fn small_global_caps_still_admit_an_authenticated_client() {
+        let one = Sessions::with_limits(Duration::from_secs(30), 1, 256, 25);
+        assert!(!one.can_open(None));
+        assert!(!one.open_session(Some("anon"), None));
+        assert!(one.open_session(Some("auth"), Some("alpha")));
+        let two = Sessions::with_limits(Duration::from_secs(30), 2, 256, 25);
+        assert!(!two.open_session(Some("anon"), None));
+        assert!(two.open_session(Some("a"), Some("alpha")));
+        assert!(two.open_session(Some("b"), Some("beta")));
     }
 
     #[test]

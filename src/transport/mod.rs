@@ -139,7 +139,6 @@ impl Gateway {
             otel: None,
         };
         gateway.bind_audit_policy();
-        gateway.sessions.open_session(Some("default"), None);
         gateway
     }
     fn bind_audit_policy(&self) {

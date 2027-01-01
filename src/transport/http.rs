@@ -429,8 +429,7 @@ where
         } else {
             state.pipeline.session_is_live(client_id, id)
         };
-        if !known {
-            state.pipeline.session_closed_for(client_id, id);
+        if !known || id == "default" {
             return Ok(session_missing());
         }
     } else if delete {
@@ -489,7 +488,7 @@ where
             }
         } else if post && session.is_none() {
             if let Some(id) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                if crate::session::validate_session_id(id) {
+                if id != "default" && crate::session::validate_session_id(id) {
                     state.pipeline.session_opened_for(client_id, id);
                 }
             }
@@ -611,7 +610,7 @@ fn event_stream(
 mod tests {
     use super::*;
     use crate::{approval::AutoDenyGate, policy::PolicyEngine, transport::Gateway};
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use serde_json::{json, Value};
     async fn serve(app: Router) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -671,6 +670,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        proxy.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn expired_session_404_keeps_the_tombstone() {
+        let upstream = Router::new().route(
+            "/mcp",
+            post(|body: Bytes| async move {
+                let mut response = Response::new(Body::from(body));
+                response
+                    .headers_mut()
+                    .insert("mcp-session-id", "sess1".parse().unwrap());
+                response
+            }),
+        );
+        let gate = Gateway {
+            audit: None,
+            require_sandbox: false,
+            policy: PolicyEngine::from_yaml(
+                "version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]",
+            )
+            .unwrap(),
+            approval: Box::new(AutoDenyGate),
+            observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
+            failed_clients: Default::default(),
+            sessions: crate::session::Sessions::with_limits(
+                std::time::Duration::from_secs(1),
+                4096,
+                256,
+                25,
+            ),
+            otel: None,
+        };
+        assert!(gate.sessions.open_session(Some("sess1"), None));
+        gate.sessions
+            .mark_taint(Some("sess1"), None, "no-exfil-after-dotenv");
+        let gate = Arc::new(gate);
+        let (url, server) = serve(upstream).await.unwrap();
+        let (url, proxy) = serve(router(url.parse().unwrap(), gate.clone()).unwrap())
+            .await
+            .unwrap();
+        gate.sessions.advance(std::time::Duration::from_secs(2));
+        let client = reqwest::Client::new();
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
+        let expired = client
+            .post(&url)
+            .header("mcp-session-id", "sess1")
+            .json(&call)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::NOT_FOUND);
+        assert!(gate.sessions.knows_session(Some("sess1"), None));
+        assert!(gate
+            .sessions
+            .tainted(Some("sess1"), None, "no-exfil-after-dotenv"));
+        let init = json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}});
+        let opened = client.post(&url).json(&init).send().await.unwrap();
+        assert!(opened.status().is_success());
+        let again = client
+            .post(&url)
+            .header("mcp-session-id", "sess1")
+            .json(&call)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        assert!(gate
+            .sessions
+            .tainted(Some("sess1"), None, "no-exfil-after-dotenv"));
+        proxy.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_default_session_is_not_found() {
+        let upstream = Router::new().route("/mcp", post(|body: Bytes| async move { body }));
+        let gate = Gateway {
+            audit: None,
+            require_sandbox: false,
+            policy: PolicyEngine::from_yaml(
+                "version: 1\ndefaults: {action: allow}\ntools: [{name: echo, action: allow}]",
+            )
+            .unwrap(),
+            approval: Box::new(AutoDenyGate),
+            observe: false,
+            metrics: Default::default(),
+            policy_path: None,
+            client_policies: Default::default(),
+            failed_clients: Default::default(),
+            sessions: Default::default(),
+            otel: None,
+        };
+        let (url, server) = match serve(upstream).await {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let (url, proxy) = serve(router(url.parse().unwrap(), Arc::new(gate)).unwrap())
+            .await
+            .unwrap();
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}});
+        let denied = reqwest::Client::new()
+            .post(&url)
+            .header("mcp-session-id", "default")
+            .json(&call)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
         proxy.abort();
         server.abort();
     }
