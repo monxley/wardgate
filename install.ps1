@@ -5,8 +5,8 @@
 #
 # Environment:
 #   PREFIX              Directory that receives the binaries (default: $HOME\.local\bin)
-#   WARDGATE_VERSION    Pin wardgate (default: v0.6.1). Set to "latest" to opt in to the newest release.
-#   WARDMEM_VERSION     Pin wardmem (default: v0.6.1). Set to "latest" to opt in to the newest release.
+#   WARDGATE_VERSION    Pin wardgate (default: v0.7.0). Set to "latest" to opt in to the newest release.
+#   WARDMEM_VERSION     Pin wardmem (default: v0.7.1). Set to "latest" to opt in to the newest release.
 #   SKILL_GATE_REV      Git commit SHA for skill-gate (default: 507e2f84189bcfaa569c7d520ce47eafbfa1855d, tag v0.5.0)
 #
 # TODO: after monxley publishes the PyPI distribution, add an opt-in exact pin:
@@ -79,7 +79,10 @@ function Get-LatestTag([string]$Repo) {
 
 function Resolve-ReleaseTag([string]$Repo, [string]$Requested) {
     if ([string]::IsNullOrWhiteSpace($Requested) -or $Requested -eq "latest" -or $Requested -eq "LATEST") {
-        if ([string]::IsNullOrWhiteSpace($Requested)) { return "v0.6.1" }
+        if ([string]::IsNullOrWhiteSpace($Requested)) {
+            if ($Repo -eq $WardmemRepo) { return "v0.7.1" }
+            return "v0.7.0"
+        }
         return Get-LatestTag $Repo
     }
     return Normalize-Tag $Requested
@@ -126,8 +129,8 @@ if ($SkillGateRev -notmatch "^[0-9a-f]{40}$") {
 
 $prefix = Get-PrefixDir
 $arch = Get-Arch
-$wardgateReq = if ($env:WARDGATE_VERSION) { $env:WARDGATE_VERSION } else { "v0.6.1" }
-$wardmemReq = if ($env:WARDMEM_VERSION) { $env:WARDMEM_VERSION } else { "v0.6.1" }
+$wardgateReq = if ($env:WARDGATE_VERSION) { $env:WARDGATE_VERSION } else { "v0.7.0" }
+$wardmemReq = if ($env:WARDMEM_VERSION) { $env:WARDMEM_VERSION } else { "v0.7.1" }
 
 Write-Output "Bundle install plan"
 Write-Output "  os/arch:     windows/$arch"

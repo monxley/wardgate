@@ -412,7 +412,7 @@ struct Options {
     /// Per authenticated client live-plus-tombstone cap.
     #[arg(long, default_value_t = 256)]
     max_sessions_per_client: usize,
-    /// Percent of the global cap reserved away from the anonymous client.
+    /// Percent of the global session table available to the anonymous client.
     #[arg(long, default_value_t = 25)]
     anonymous_session_share: usize,
     #[arg(long)]

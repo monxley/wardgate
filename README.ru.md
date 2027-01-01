@@ -62,7 +62,7 @@ cargo install --locked --path .
 Linux `x86_64`:
 
 ```sh
-tag=v0.6.1
+tag=v0.7.0
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/wardgate-linux-x86_64"
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
@@ -75,7 +75,7 @@ chmod +x wardgate-linux-x86_64
 macOS Apple Silicon (`wardgate-macos-aarch64`) и Intel (`wardgate-macos-x86_64`):
 
 ```sh
-tag=v0.6.1
+tag=v0.7.0
 asset=wardgate-macos-aarch64
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
@@ -87,7 +87,7 @@ chmod +x "${asset}"
 Windows `x86_64` (`wardgate-windows-x86_64.exe`), из PowerShell:
 
 ```powershell
-$tag = "v0.6.1"
+$tag = "v0.7.0"
 $asset = "wardgate-windows-x86_64.exe"
 Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/$asset" -OutFile $asset
 Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
@@ -211,7 +211,7 @@ wardgate validate-policy --policy policy.yaml
 
 Ограничения путей, allowlist доменов, rate limit и правила подтверждения смотрите в [examples/policy.yaml](examples/policy.yaml). `path_allow`, `path_deny` и sandbox-гранты должны быть абсолютными путями (или glob, начинающимся с `*`, например `**/.env`). Относительные пути вроде `repo/README.md` отклоняются. Опциональные `defaults.secret_patterns` и `defaults.secret_allowlist` добавляют пользовательские regex сканера с лимитами длины и размера компиляции. Для реального дочернего процесса замените mock-команду его исполняемым файлом и аргументами и явно включите runtime-зависимости в sandbox-гранты. На Linux wrap в режиме enforce требует Landlock + seccomp и завершается с ошибкой, если эти механизмы недоступны. `--allow-degraded-sandbox` разрешает деградацию явно; факт opt-in пишется в лог и метрики. `--observe` сохраняет прежний путь с предупреждением.
 
-HTTP-сессия создаётся только когда upstream возвращает `mcp-session-id` на `initialize` без сессии. Клиент должен передавать этот идентификатор в следующих запросах. Неизвестный или истёкший идентификатор отклоняется с HTTP 404 и `unknown mcp-session-id; re-initialize`. Ответ 404 не удаляет состояние сессии. Клиент, достигший лимита сессий, получает HTTP 503 и не может выполнить initialize, пока не отправит DELETE. Имя stdio-сессии `default` по HTTP не принимается. Stateless upstream, который никогда не возвращает `mcp-session-id`, по HTTP работать не будет: следующие запросы завершаются 404. Если upstream вернул идентификатор, а wardgate не смог его записать, клиент увидит этот идентификатор один раз, а следующие запросы получат 404. Это отказ доступности, а не способ повторно использовать tainted-сессию. Значения по умолчанию: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. Анонимный лимит равен `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, и хотя бы один глобальный слот остаётся для аутентифицированного клиента. `wardgate run` отклоняет `--max-sessions` меньше 4. Если upstream возвращает `mcp-session-id: default` на initialize, шлюз отвечает HTTP 502. Без аутентификации или с одним общим bearer-токеном все вызывающие стороны — это клиент `""` и общая квота, поэтому любой пользователь может исчерпать её для остальных. Используйте `--auth-tokens-file` с отдельным токеном на клиента.
+HTTP-сессия создаётся только когда upstream возвращает `mcp-session-id` на `initialize` без сессии. Клиент должен передавать этот идентификатор в следующих запросах. Неизвестный или истёкший идентификатор отклоняется с HTTP 404 и `unknown mcp-session-id; re-initialize`. Ответ 404 не удаляет состояние сессии. Клиент, достигший лимита сессий, получает HTTP 503 и не может выполнить initialize, пока не отправит DELETE. Имя stdio-сессии `default` по HTTP не принимается. Stateless upstream, который никогда не возвращает `mcp-session-id`, по HTTP работать не будет: следующие запросы завершаются 404. Если upstream вернул идентификатор, а wardgate не смог его записать, клиент увидит этот идентификатор один раз, а следующие запросы получат 404. Это отказ доступности, а не способ повторно использовать tainted-сессию. Значения по умолчанию: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. `--anonymous-session-share` — доля анонимного клиента в глобальной таблице сессий. Анонимный лимит равен `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, и хотя бы один глобальный слот остаётся для аутентифицированного клиента. `wardgate run` отклоняет `--max-sessions` меньше 4. Если upstream возвращает `mcp-session-id: default` на initialize, шлюз отвечает HTTP 502. Без аутентификации или с одним общим bearer-токеном все вызывающие стороны — это клиент `""` и общая квота, поэтому любой пользователь может исчерпать её для остальных. Используйте `--auth-tokens-file` с отдельным токеном на клиента.
 
 `tools_list` принимает `off`, `warn` (по умолчанию) или `block`. Опциональный `tools_list_pin` указывает на JSON-пин хешей `name`, `description` и `inputSchema`. Пины v0.2 только с description по-прежнему загружаются. `--quota-state` сохраняет бюджеты `max_calls` и корзины rate-limit между перезапусками.
 
@@ -398,7 +398,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Проверка и ADR
 
-Локальный набор тестов (`cargo test --locked`): **182/182 passed** (68 unit-тестов, 94 сценария attack-suite, 13 CLI-тестов, 3 интеграционных теста, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` добавляет тест preview-подписанта (**183** с этой фичей).
+Локальный набор тестов (`cargo test --locked`): **239/239 passed** (105 unit-тестов библиотеки, 106 сценариев attack-suite, 17 CLI-тестов, 3 интеграционных теста, 2 теста корпуса бенчмарков, 2 теста lint профилей, 2 теста Unicode-корпуса и 2 unit-теста бинарника), плюс `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` добавляет тест preview-подписанта (**240** с этой фичей).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)

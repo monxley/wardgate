@@ -62,7 +62,7 @@ Prebuilt binaries are attached to [GitHub Releases](https://github.com/monxley/w
 Linux `x86_64`:
 
 ```sh
-tag=v0.6.1
+tag=v0.7.0
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/wardgate-linux-x86_64"
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
@@ -75,7 +75,7 @@ Linux `aarch64` uses `wardgate-linux-aarch64`. The static musl build is `wardgat
 macOS Apple Silicon (`wardgate-macos-aarch64`) and Intel (`wardgate-macos-x86_64`):
 
 ```sh
-tag=v0.6.1
+tag=v0.7.0
 asset=wardgate-macos-aarch64
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardgate/releases/download/${tag}/SHA256SUMS"
@@ -87,7 +87,7 @@ chmod +x "${asset}"
 Windows `x86_64` (`wardgate-windows-x86_64.exe`), from PowerShell:
 
 ```powershell
-$tag = "v0.6.1"
+$tag = "v0.7.0"
 $asset = "wardgate-windows-x86_64.exe"
 Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/$asset" -OutFile $asset
 Invoke-WebRequest -Uri "https://github.com/monxley/wardgate/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
@@ -213,7 +213,7 @@ wardgate validate-policy --policy policy.yaml
 
 See [examples/policy.yaml](examples/policy.yaml) for path constraints, domain allowlists, rate limits, and approval rules. `path_allow`, `path_deny` and sandbox grants must be absolute paths (or a glob starting with `*`, such as `**/.env`). Relative paths such as `repo/README.md` are rejected. Optional `defaults.secret_patterns` and `defaults.secret_allowlist` add custom scanner regexes with length and compile-size limits. For a real child process, replace the mock command with its executable and arguments, and include runtime dependencies in explicit sandbox grants. On Linux, enforce-mode wrap requires Landlock + seccomp and fails closed when those controls are unavailable. Pass `--allow-degraded-sandbox` only when a degraded child is acceptable; the opt-in is logged and counted in metrics. `--observe` keeps the previous warn-and-continue path.
 
-HTTP sessions are created only when the upstream returns `mcp-session-id` for a session-less `initialize`. The client must send that upstream id on later requests. An unknown or expired id returns HTTP 404 and `unknown mcp-session-id; re-initialize`. A 404 does not delete session state. A client that has reached its session cap cannot initialize: the gateway returns HTTP 503 until the client sends DELETE. The stdio session name `default` is not accepted over HTTP. A stateless upstream that never returns `mcp-session-id` cannot be used over HTTP; later requests fail closed with 404. If the upstream returns an id and wardgate cannot record it, the client sees that id once and later requests return 404. That is an availability failure, not a way to reuse a tainted session. Defaults: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. The anonymous cap is `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, and at least one global slot stays reserved for an authenticated client. `wardgate run` rejects `--max-sessions` below 4. If the upstream returns `mcp-session-id: default` on initialize, the gateway answers HTTP 502. Without auth, or with one shared bearer token, every caller is client `""` and shares one quota, so any user can saturate the others. Use `--auth-tokens-file` with a separate token per client.
+HTTP sessions are created only when the upstream returns `mcp-session-id` for a session-less `initialize`. The client must send that upstream id on later requests. An unknown or expired id returns HTTP 404 and `unknown mcp-session-id; re-initialize`. A 404 does not delete session state. A client that has reached its session cap cannot initialize: the gateway returns HTTP 503 until the client sends DELETE. The stdio session name `default` is not accepted over HTTP. A stateless upstream that never returns `mcp-session-id` cannot be used over HTTP; later requests fail closed with 404. If the upstream returns an id and wardgate cannot record it, the client sees that id once and later requests return 404. That is an availability failure, not a way to reuse a tainted session. Defaults: `--session-ttl-secs 1800`, `--max-sessions 4096`, `--max-sessions-per-client 256`, `--anonymous-session-share 25`. `--anonymous-session-share` is the anonymous client's share of the global table. The anonymous cap is `max(1, floor(--max-sessions * --anonymous-session-share / 100))`, and at least one global slot stays reserved for an authenticated client. `wardgate run` rejects `--max-sessions` below 4. If the upstream returns `mcp-session-id: default` on initialize, the gateway answers HTTP 502. Without auth, or with one shared bearer token, every caller is client `""` and shares one quota, so any user can saturate the others. Use `--auth-tokens-file` with a separate token per client.
 
 `tools_list` accepts `off`, `warn` (default) or `block`. Optional `tools_list_pin` points at a JSON pin of tool `name`, `description` and `inputSchema` hashes. v0.2 description-only pins still load. `--quota-state` persists `max_calls` budgets and rate-limit buckets across restarts.
 
@@ -408,7 +408,7 @@ WARDGATE_PERCENTILES=1 cargo bench --bench proxy_overhead
 
 ## Verification & ADRs
 
-Local test suite (`cargo test --locked`): **182/182 passed** (68 unit tests, 94 attack-suite scenarios, 13 CLI tests, 3 integration tests, 2 Unicode corpus tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` adds the preview signer test (**183** with that feature).
+Local test suite (`cargo test --locked`): **239/239 passed** (105 library unit tests, 106 attack-suite scenarios, 17 CLI tests, 3 integration tests, 2 benchmark-corpus tests, 2 profile lint tests, 2 Unicode corpus tests, and 2 binary unit tests), plus `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. `cargo test --locked --features pq-preview` adds the preview signer test (**240** with that feature).
 
 Architecture Decision Records:
 - [ADR 001 — Single-binary proxy](docs/adr/001-single-binary-proxy.md)
