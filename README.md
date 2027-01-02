@@ -576,6 +576,10 @@ Caused by:
 ```
 
 
+## MCP Registry
+
+- MCP Registry name: `mcp-name: io.github.monxley/wardgate`
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).

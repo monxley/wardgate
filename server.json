@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.monxley/wardgate",
+  "title": "Wardgate",
+  "description": "Rust security gateway for AI agents and MCP servers with YAML policies and Linux sandboxing.",
+  "repository": {
+    "url": "https://github.com/monxley/wardgate",
+    "source": "github",
+    "id": "1511833261"
+  },
+  "websiteUrl": "https://github.com/monxley/wardgate#install",
+  "version": "0.7.0"
+}
